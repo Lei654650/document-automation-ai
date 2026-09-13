@@ -106,7 +106,7 @@ def _load_project_env() -> None:
 _load_project_env()
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("document_automation_ai")
-APP_VERSION = "46.0.0"
+APP_VERSION = "46.0.1"
 IS_VERCEL = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("AWS_LAMBDA_FUNCTION_NAME") or Path('/var/task').exists())
 CLOUD_MODE = IS_VERCEL or os.getenv("CLOUD_MODE", "false").lower() in {"1", "true", "yes", "on"}
 APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
@@ -137,6 +137,9 @@ FRONTEND_DIST = BASE_DIR / "static"
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+LEMON_SQUEEZY_API_KEY = os.getenv("LEMON_SQUEEZY_API_KEY", "").strip()
+LEMON_SQUEEZY_STORE_ID = os.getenv("LEMON_SQUEEZY_STORE_ID", "").strip()
+LEMON_SQUEEZY_WEBHOOK_SECRET = os.getenv("LEMON_SQUEEZY_WEBHOOK_SECRET", "").strip()
 
 
 def _env_enabled(name: str, default: bool = False) -> bool:
@@ -146,9 +149,22 @@ def _env_enabled(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-# Stripe is the single payment processor. Alipay and WeChat Pay are presented
-# as Stripe Checkout payment methods, so the application never stores wallet,
-# bank-card or QR-code credentials itself.
+# Lemon Squeezy is the preferred production payment provider. Stripe remains
+# available as a compatibility fallback for existing deployments. The app never
+# stores card or wallet credentials itself; checkout is hosted by the provider.
+LEMON_SQUEEZY_TEST_MODE = _env_enabled("LEMON_SQUEEZY_TEST_MODE", False)
+LEMON_SQUEEZY_API_BASE = os.getenv("LEMON_SQUEEZY_API_BASE", "https://api.lemonsqueezy.com/v1").strip().rstrip("/")
+LEMON_SQUEEZY_VARIANTS = {
+    "starter_monthly": os.getenv("LEMON_SQUEEZY_VARIANT_STARTER_MONTHLY", "").strip(),
+    "starter_yearly": os.getenv("LEMON_SQUEEZY_VARIANT_STARTER_YEARLY", "").strip(),
+    "professional_monthly": os.getenv("LEMON_SQUEEZY_VARIANT_PROFESSIONAL_MONTHLY", "").strip(),
+    "professional_yearly": os.getenv("LEMON_SQUEEZY_VARIANT_PROFESSIONAL_YEARLY", "").strip(),
+    "business_monthly": os.getenv("LEMON_SQUEEZY_VARIANT_BUSINESS_MONTHLY", "").strip(),
+    "business_yearly": os.getenv("LEMON_SQUEEZY_VARIANT_BUSINESS_YEARLY", "").strip(),
+    "credits_1000": os.getenv("LEMON_SQUEEZY_VARIANT_CREDITS_1000", "").strip(),
+    "credits_5000": os.getenv("LEMON_SQUEEZY_VARIANT_CREDITS_5000", "").strip(),
+    "credits_20000": os.getenv("LEMON_SQUEEZY_VARIANT_CREDITS_20000", "").strip(),
+}
 STRIPE_CARD_ENABLED = _env_enabled("STRIPE_CARD_ENABLED", True)
 STRIPE_ALIPAY_ENABLED = _env_enabled("STRIPE_ALIPAY_ENABLED", True)
 STRIPE_WECHAT_PAY_ENABLED = _env_enabled("STRIPE_WECHAT_PAY_ENABLED", True)
@@ -447,8 +463,8 @@ PAYMENT_METHOD_CATALOG = {
         "label_zh": "银行卡",
         "supports_recurring": True,
         "billing_model": "recurring",
-        "description": "Visa, Mastercard and other card wallets supported by Stripe Checkout.",
-        "description_zh": "通过 Stripe Checkout 使用 Visa、Mastercard 等银行卡付款。",
+        "description": "Secure hosted checkout. Available methods are controlled by the payment provider.",
+        "description_zh": "通过支付平台托管结算，实际可用方式由支付平台账户配置决定。",
     },
     "alipay": {
         "label": "Alipay",
@@ -469,47 +485,245 @@ PAYMENT_METHOD_CATALOG = {
 }
 
 
+def lemonsqueezy_configured() -> bool:
+    return bool(LEMON_SQUEEZY_API_KEY and LEMON_SQUEEZY_STORE_ID)
+
+
+def lemonsqueezy_checkout_ready() -> bool:
+    return bool(lemonsqueezy_configured() and LEMON_SQUEEZY_WEBHOOK_SECRET)
+
+
+def lemonsqueezy_missing_variants() -> list[str]:
+    required = [
+        plan_id for plan_id, plan in PAYMENT_PLANS.items()
+        if plan.get("amount_cents", 0) > 0 and plan.get("kind") != "contact"
+    ]
+    return [plan_id for plan_id in required if not LEMON_SQUEEZY_VARIANTS.get(plan_id)]
+
+
 def payment_provider() -> str:
+    if lemonsqueezy_configured():
+        return "lemonsqueezy"
     return "stripe" if STRIPE_SECRET_KEY else "demo"
 
 
 def payment_methods_config() -> list[dict]:
-    configured = bool(STRIPE_SECRET_KEY)
-    toggles = {
-        "card": STRIPE_CARD_ENABLED,
-        "alipay": STRIPE_ALIPAY_ENABLED,
-        "wechat_pay": STRIPE_WECHAT_PAY_ENABLED,
-    }
+    provider = payment_provider()
+    if provider == "lemonsqueezy":
+        configured = lemonsqueezy_configured()
+        available = lemonsqueezy_checkout_ready()
+        return [{
+            "id": "card",
+            "label": "Lemon Squeezy secure checkout",
+            "label_zh": "Lemon Squeezy 安全结算",
+            "supports_recurring": True,
+            "billing_model": "recurring",
+            "description": "Hosted checkout by Lemon Squeezy. Card/PayPal availability is controlled by your Lemon Squeezy store.",
+            "description_zh": "由 Lemon Squeezy 托管结算；银行卡/PayPal 等实际可用方式以商店后台配置为准。",
+            "processor": "lemonsqueezy",
+            "configured": configured,
+            "enabled": True,
+            "available": available,
+        }]
+    if provider == "stripe":
+        toggles = {
+            "card": STRIPE_CARD_ENABLED,
+            "alipay": STRIPE_ALIPAY_ENABLED,
+            "wechat_pay": STRIPE_WECHAT_PAY_ENABLED,
+        }
+        methods = []
+        for method_id, metadata in PAYMENT_METHOD_CATALOG.items():
+            enabled = bool(toggles[method_id])
+            methods.append({
+                "id": method_id,
+                **metadata,
+                "processor": "stripe",
+                "configured": True,
+                "enabled": enabled,
+                "available": enabled,
+            })
+        return methods
     methods = []
     for method_id, metadata in PAYMENT_METHOD_CATALOG.items():
-        enabled = bool(toggles[method_id])
         methods.append({
             "id": method_id,
             **metadata,
-            "processor": "stripe",
-            "configured": configured,
-            "enabled": enabled,
-            "available": configured and enabled,
+            "processor": "demo",
+            "configured": False,
+            "enabled": True,
+            "available": PAYMENT_TEST_MODE,
         })
     return methods
 
 
 def payment_production_ready() -> bool:
-    return bool(STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET and not PAYMENT_TEST_MODE)
+    provider = payment_provider()
+    if provider == "lemonsqueezy":
+        return bool(
+            lemonsqueezy_checkout_ready()
+            and not LEMON_SQUEEZY_TEST_MODE
+            and not PAYMENT_TEST_MODE
+            and not lemonsqueezy_missing_variants()
+        )
+    if provider == "stripe":
+        return bool(STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET and not PAYMENT_TEST_MODE)
+    return False
 
 
 def _payment_method(method_id: str) -> dict:
+    provider = payment_provider()
+    if provider == "lemonsqueezy":
+        if method_id != "card":
+            raise HTTPException(status_code=400, detail={
+                "code": "PAYMENT_METHOD_INVALID",
+                "message": "Lemon Squeezy uses its hosted checkout; choose the secure checkout option.",
+            })
+        return payment_methods_config()[0]
     method = PAYMENT_METHOD_CATALOG.get(method_id)
     if method is None:
         raise HTTPException(status_code=400, detail={"code": "PAYMENT_METHOD_INVALID", "message": "Unsupported payment method."})
-    toggle = {
-        "card": STRIPE_CARD_ENABLED,
-        "alipay": STRIPE_ALIPAY_ENABLED,
-        "wechat_pay": STRIPE_WECHAT_PAY_ENABLED,
-    }[method_id]
-    if not toggle:
-        raise HTTPException(status_code=503, detail={"code": "PAYMENT_METHOD_DISABLED", "message": f"{method['label']} is disabled by the administrator."})
+    if provider == "stripe":
+        toggle = {
+            "card": STRIPE_CARD_ENABLED,
+            "alipay": STRIPE_ALIPAY_ENABLED,
+            "wechat_pay": STRIPE_WECHAT_PAY_ENABLED,
+        }[method_id]
+        if not toggle:
+            raise HTTPException(status_code=503, detail={"code": "PAYMENT_METHOD_DISABLED", "message": f"{method['label']} is disabled by the administrator."})
     return method
+
+
+def _lemonsqueezy_api_request(path: str, payload: dict | None = None, method: str = "GET") -> dict:
+    if not lemonsqueezy_configured():
+        raise RuntimeError("Lemon Squeezy API key/store ID is not configured.")
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"{LEMON_SQUEEZY_API_BASE}/{path.lstrip('/')}",
+        data=body,
+        method=method.upper(),
+        headers={
+            "Accept": "application/vnd.api+json",
+            "Content-Type": "application/vnd.api+json",
+            "Authorization": f"Bearer {LEMON_SQUEEZY_API_KEY}",
+            "User-Agent": f"DocumentAutomationAI/{APP_VERSION}",
+        },
+    )
+    try:
+        context = ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(request, timeout=30, context=context) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:2000]
+        raise RuntimeError(f"Lemon Squeezy API returned HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Lemon Squeezy API request failed: {exc}") from exc
+
+
+def _lemonsqueezy_create_checkout(plan_id: str, plan: dict, payload: CheckoutCreate, payment_number: str, base_url: str) -> tuple[str, str]:
+    if not LEMON_SQUEEZY_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail={
+            "code": "LEMON_SQUEEZY_WEBHOOK_NOT_CONFIGURED",
+            "message": "Lemon Squeezy webhook secret is required before live checkout can be enabled.",
+        })
+    variant_id = str(LEMON_SQUEEZY_VARIANTS.get(plan_id) or "").strip()
+    if not variant_id:
+        raise HTTPException(status_code=503, detail={
+            "code": "LEMON_SQUEEZY_VARIANT_NOT_CONFIGURED",
+            "message": f"Lemon Squeezy Variant ID is missing for plan '{plan_id}'.",
+        })
+    success_url = PAYMENT_SUCCESS_URL or f"{base_url}/?payment=success&payment_number={{PAYMENT_NUMBER}}"
+    success_url = success_url.replace("{PAYMENT_NUMBER}", urllib.parse.quote(payment_number))
+    custom_data = {
+        "payment_number": payment_number,
+        "plan_id": plan_id,
+        "customer_email": payload.customer_email.strip().lower(),
+        "credits": str(plan.get("credits", 0)),
+    }
+    api_payload = {
+        "data": {
+            "type": "checkouts",
+            "attributes": {
+                "custom_price": int(plan["amount_cents"]),
+                "product_options": {
+                    "redirect_url": success_url,
+                    "enabled_variants": [int(variant_id)],
+                },
+                "checkout_data": {
+                    "email": payload.customer_email.strip().lower(),
+                    "name": payload.customer_name.strip(),
+                    "custom": custom_data,
+                },
+                "test_mode": bool(LEMON_SQUEEZY_TEST_MODE),
+            },
+            "relationships": {
+                "store": {"data": {"type": "stores", "id": str(LEMON_SQUEEZY_STORE_ID)}},
+                "variant": {"data": {"type": "variants", "id": str(variant_id)}},
+            },
+        }
+    }
+    response = _lemonsqueezy_api_request("checkouts", api_payload, "POST")
+    data = response.get("data") or {}
+    attrs = data.get("attributes") or {}
+    checkout_id = str(data.get("id") or "").strip()
+    checkout_url = str(attrs.get("url") or "").strip()
+    if not checkout_id or not checkout_url:
+        raise RuntimeError("Lemon Squeezy did not return a Checkout ID and URL.")
+    return checkout_id, checkout_url
+
+
+def _lemonsqueezy_webhook_signature_valid(payload: bytes, signature: str) -> bool:
+    if not LEMON_SQUEEZY_WEBHOOK_SECRET or not signature:
+        return False
+    expected = hmac.new(
+        LEMON_SQUEEZY_WEBHOOK_SECRET.encode("utf-8"),
+        payload,
+        hashlib.sha256,
+    ).hexdigest()
+    return secrets.compare_digest(expected.lower(), signature.strip().lower())
+
+
+def _lemonsqueezy_data(payload: dict) -> tuple[dict, dict, dict]:
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    attrs = data.get("attributes") if isinstance(data.get("attributes"), dict) else {}
+    return meta, data, attrs
+
+
+def _lemonsqueezy_custom_data(payload: dict) -> dict:
+    meta, _, _ = _lemonsqueezy_data(payload)
+    custom = meta.get("custom_data")
+    return custom if isinstance(custom, dict) else {}
+
+
+def _lemonsqueezy_subscription_id(data: dict, attrs: dict) -> str:
+    if str(data.get("type") or "") == "subscriptions":
+        return str(data.get("id") or "").strip()
+    direct = attrs.get("subscription_id")
+    if direct:
+        return str(direct).strip()
+    first_order_item = attrs.get("first_order_item") or {}
+    if isinstance(first_order_item, dict) and first_order_item.get("subscription_id"):
+        return str(first_order_item.get("subscription_id")).strip()
+    return ""
+
+
+def _lemonsqueezy_period_end(attrs: dict) -> str:
+    return str(attrs.get("ends_at") or attrs.get("renews_at") or "").strip()
+
+
+def _lemonsqueezy_event_id(event_name: str, raw_payload: bytes) -> str:
+    digest = hashlib.sha256(raw_payload).hexdigest()
+    return f"lemonsqueezy:{event_name}:{digest}"
+
+
+def _lemonsqueezy_validate_event(payload: dict) -> tuple[dict, dict, dict]:
+    meta, data, attrs = _lemonsqueezy_data(payload)
+    store_id = attrs.get("store_id")
+    if store_id not in (None, "") and str(store_id) != str(LEMON_SQUEEZY_STORE_ID):
+        raise HTTPException(status_code=400, detail="Lemon Squeezy webhook store ID does not match this deployment.")
+    if "test_mode" in attrs and bool(attrs.get("test_mode")) != bool(LEMON_SQUEEZY_TEST_MODE):
+        raise HTTPException(status_code=400, detail="Lemon Squeezy webhook test/live mode does not match this deployment.")
+    return meta, data, attrs
 
 
 def mark_payment_paid(
@@ -517,22 +731,46 @@ def mark_payment_paid(
     provider_session_id: str = "",
     provider_payment_id: str = "",
     provider_event_id: str = "",
+    period_end: str = "",
 ) -> bool:
     def operation(db):
         row = db.execute("SELECT * FROM payment_orders WHERE payment_number=?", (payment_number,)).fetchone()
         if row is None:
             return False
-        if row["status"] == "paid":
-            return True
+        if provider_event_id:
+            duplicate = db.execute(
+                "SELECT id FROM payment_events WHERE provider_event_id=?",
+                (provider_event_id,),
+            ).fetchone()
+            if duplicate is not None:
+                return True
         now = utc_now()
+        if row["status"] == "paid":
+            db.execute(
+                "UPDATE payment_orders SET provider_session_id=COALESCE(NULLIF(?,''),provider_session_id), "
+                "provider_payment_id=COALESCE(NULLIF(?,''),provider_payment_id), updated_at=? WHERE id=?",
+                (provider_session_id, provider_payment_id, now, row["id"]),
+            )
+            if period_end.strip() and PAYMENT_PLANS.get(row["plan_id"], {}).get("kind") == "subscription":
+                email = row["customer_email"].strip().lower()
+                db.execute(
+                    "UPDATE customer_wallets SET current_period_end=?,updated_at=? WHERE customer_email=?",
+                    (period_end.strip(), now, email),
+                )
+                db.execute(
+                    "UPDATE licenses SET expires_at=? WHERE payment_number=?",
+                    (period_end.strip(), row["payment_number"]),
+                )
+            return True
         plan = PAYMENT_PLANS.get(row["plan_id"], {})
         email = row["customer_email"].strip().lower()
-        period_end = ""
-        if plan.get("kind") == "subscription":
+        entitlement_end = period_end.strip()
+        if plan.get("kind") == "subscription" and not entitlement_end:
             period_days = 366 if plan.get("billing") == "yearly" else 31
-            period_end = (datetime.now(timezone.utc) + timedelta(days=period_days)).isoformat()
+            entitlement_end = (datetime.now(timezone.utc) + timedelta(days=period_days)).isoformat()
         db.execute(
-            "UPDATE payment_orders SET status='paid', provider_session_id=COALESCE(NULLIF(?,''),provider_session_id), provider_payment_id=COALESCE(NULLIF(?,''),provider_payment_id), paid_at=?, updated_at=? WHERE id=?",
+            "UPDATE payment_orders SET status='paid', provider_session_id=COALESCE(NULLIF(?,''),provider_session_id), "
+            "provider_payment_id=COALESCE(NULLIF(?,''),provider_payment_id), paid_at=?, updated_at=? WHERE id=?",
             (provider_session_id, provider_payment_id, now, now, row["id"]),
         )
         wallet = db.execute("SELECT * FROM customer_wallets WHERE customer_email=?", (email,)).fetchone()
@@ -543,7 +781,7 @@ def mark_payment_paid(
         if plan.get("kind") == "subscription":
             db.execute(
                 f"UPDATE customer_wallets SET {column}=?, plan_id=?, plan_status='active', current_period_end=?, updated_at=? WHERE customer_email=?",
-                (row["credits"], row["plan_id"], period_end, now, email),
+                (row["credits"], row["plan_id"], entitlement_end, now, email),
             )
         else:
             db.execute(f"UPDATE customer_wallets SET {column}={column}+?, updated_at=? WHERE customer_email=?", (row["credits"], now, email))
@@ -552,7 +790,7 @@ def mark_payment_paid(
             (email,),
         ).fetchone()["total"]
         note = "Payment credited"
-        if row["payment_method"] in {"alipay", "wechat_pay"} and plan.get("kind") == "subscription":
+        if row["provider"] == "stripe" and row["payment_method"] in {"alipay", "wechat_pay"} and plan.get("kind") == "subscription":
             note = "Prepaid plan credited (manual renewal)"
         db.execute(
             "INSERT INTO credit_ledger (customer_email,transaction_type,bucket,credits,balance_after,reference,note,created_at) VALUES (?,?,?,?,?,?,?,?)",
@@ -561,12 +799,13 @@ def mark_payment_paid(
         db.execute(
             "INSERT INTO payment_events (payment_order_id,provider_event_id,event_type,payload_json,created_at) VALUES (?,?,?,?,?)",
             (row["id"], provider_event_id, "payment.paid", json.dumps({
+                "provider": row["provider"],
                 "provider_session_id": provider_session_id,
                 "provider_payment_id": provider_payment_id,
                 "payment_method": row["payment_method"],
                 "billing_model": row["billing_model"],
                 "wallet_balance": balance,
-                "current_period_end": period_end,
+                "current_period_end": entitlement_end,
             }), now),
         )
         existing_license = db.execute("SELECT id FROM licenses WHERE payment_number=?", (payment_number,)).fetchone()
@@ -574,11 +813,11 @@ def mark_payment_paid(
             license_key = "DAI-" + "-".join([secrets.token_hex(2).upper() for _ in range(4)])
             db.execute(
                 "INSERT INTO licenses (license_key,customer_email,plan_id,payment_number,status,expires_at,created_at) VALUES (?,?,?,?,'active',?,?)",
-                (license_key, email, row["plan_id"], payment_number, period_end, now),
+                (license_key, email, row["plan_id"], payment_number, entitlement_end, now),
             )
             db.execute(
                 "INSERT INTO payment_events (payment_order_id,event_type,payload_json,created_at) VALUES (?,?,?,?)",
-                (row["id"], "license.issued", json.dumps({"license_key": license_key, "expires_at": period_end}), now),
+                (row["id"], "license.issued", json.dumps({"license_key": license_key, "expires_at": entitlement_end}), now),
             )
         return True
     return bool(run_db_write(operation))
@@ -646,6 +885,7 @@ def mark_subscription_cycle_paid(
     invoice_id: str = "",
     payment_number: str = "",
     period_end: str = "",
+    provider: str = "stripe",
 ) -> bool:
     subscription_id = subscription_id.strip()
     provider_event_id = provider_event_id.strip() or (f"invoice:{invoice_id.strip()}" if invoice_id.strip() else "")
@@ -663,15 +903,15 @@ def mark_subscription_cycle_paid(
         row = None
         if subscription_id:
             row = db.execute(
-                "SELECT * FROM payment_orders WHERE provider='stripe' AND billing_model='recurring' "
+                "SELECT * FROM payment_orders WHERE provider=? AND billing_model='recurring' "
                 "AND provider_payment_id=? ORDER BY id DESC LIMIT 1",
-                (subscription_id,),
+                (provider, subscription_id),
             ).fetchone()
         if row is None and payment_number:
             row = db.execute(
-                "SELECT * FROM payment_orders WHERE payment_number=? AND provider='stripe' "
+                "SELECT * FROM payment_orders WHERE payment_number=? AND provider=? "
                 "AND billing_model='recurring'",
-                (payment_number,),
+                (payment_number, provider),
             ).fetchone()
         if row is None:
             return False
@@ -733,6 +973,8 @@ def set_subscription_status(
     status: str,
     provider_event_id: str,
     payload: dict | None = None,
+    provider: str = "stripe",
+    period_end: str = "",
 ) -> bool:
     subscription_id = subscription_id.strip()
     provider_event_id = provider_event_id.strip()
@@ -747,23 +989,53 @@ def set_subscription_status(
         if duplicate is not None:
             return True
         row = db.execute(
-            "SELECT * FROM payment_orders WHERE provider='stripe' AND billing_model='recurring' "
+            "SELECT * FROM payment_orders WHERE provider=? AND billing_model='recurring' "
             "AND provider_payment_id=? ORDER BY id DESC LIMIT 1",
-            (subscription_id,),
+            (provider, subscription_id),
         ).fetchone()
         if row is None:
             return False
         now = utc_now()
         email = row["customer_email"].strip().lower()
-        db.execute(
-            "UPDATE customer_wallets SET plan_status=?,updated_at=? WHERE customer_email=?",
-            (status, now, email),
-        )
-        if status in {"cancelled", "expired"}:
+        cycle_end = period_end.strip()
+        if cycle_end:
             db.execute(
-                "UPDATE licenses SET status=? WHERE payment_number=?",
-                (status, row["payment_number"]),
+                "UPDATE customer_wallets SET plan_status=?,current_period_end=?,updated_at=? WHERE customer_email=?",
+                (status, cycle_end, now, email),
             )
+        else:
+            db.execute(
+                "UPDATE customer_wallets SET plan_status=?,updated_at=? WHERE customer_email=?",
+                (status, now, email),
+            )
+        revoke_entitlement = status == "expired" or (provider == "stripe" and status == "cancelled")
+        if revoke_entitlement:
+            db.execute(
+                "UPDATE customer_wallets SET subscription_credits=0,updated_at=? WHERE customer_email=?",
+                (now, email),
+            )
+            db.execute(
+                "UPDATE licenses SET status='expired' WHERE payment_number=?",
+                (row["payment_number"],),
+            )
+        elif status == "cancelled":
+            # Lemon Squeezy cancellations remain valid until ends_at.
+            if cycle_end:
+                db.execute(
+                    "UPDATE licenses SET status='active',expires_at=? WHERE payment_number=?",
+                    (cycle_end, row["payment_number"]),
+                )
+        elif status in {"active", "on_trial"}:
+            if cycle_end:
+                db.execute(
+                    "UPDATE licenses SET status='active',expires_at=? WHERE payment_number=?",
+                    (cycle_end, row["payment_number"]),
+                )
+            else:
+                db.execute(
+                    "UPDATE licenses SET status='active' WHERE payment_number=?",
+                    (row["payment_number"],),
+                )
         db.execute(
             "INSERT INTO payment_events (payment_order_id,provider_event_id,event_type,payload_json,created_at) "
             "VALUES (?,?,?,?,?)",
@@ -1987,7 +2259,7 @@ def public_config(request: Request) -> dict:
         "chunk_upload": True,
         "recommended_chunk_size_bytes": 2 * 1024 * 1024,
         "registration_enabled": True,
-        "real_payments_configured": payment_provider() == "stripe",
+        "real_payments_configured": payment_provider() in {"lemonsqueezy", "stripe"},
         "authentication": {
             "smtp_configured": bool(SMTP_HOST and SMTP_FROM_EMAIL),
             "google_configured": bool(GOOGLE_CLIENT_ID),
@@ -2000,9 +2272,9 @@ def public_config(request: Request) -> dict:
         },
         "payments": {
             "provider": payment_provider(),
-            "processor": "stripe" if STRIPE_SECRET_KEY else "demo",
+            "processor": payment_provider(),
             "methods": payment_methods_config(),
-            "webhook_configured": bool(STRIPE_WEBHOOK_SECRET),
+            "webhook_configured": bool(LEMON_SQUEEZY_WEBHOOK_SECRET) if payment_provider() == "lemonsqueezy" else bool(STRIPE_WEBHOOK_SECRET),
             "test_mode": PAYMENT_TEST_MODE,
         },
     }
@@ -2032,7 +2304,7 @@ def health() -> dict:
         "storage": storage,
         "ocr": ocr_capability().__dict__,
         "translation": translation,
-        "payments": {"configured": payment_provider() == "stripe", "provider": payment_provider(), "methods": payment_methods_config()},
+        "payments": {"configured": payment_provider() in {"lemonsqueezy", "stripe"}, "provider": payment_provider(), "methods": payment_methods_config()},
         "credits_enforced": ENFORCE_CREDITS,
         "warnings": warnings,
     }
@@ -4101,14 +4373,21 @@ def ai_provider_stats() -> dict:
 @app.get("/api/admin/payment-center", dependencies=[Depends(require_admin)])
 def payment_center_admin() -> dict:
     methods = payment_methods_config()
+    provider = payment_provider()
     return {
         "title": "Payment Center",
-        "provider": payment_provider(),
+        "provider": provider,
+        "lemonsqueezy": {
+            "configured": lemonsqueezy_configured(),
+            "webhook_configured": bool(LEMON_SQUEEZY_WEBHOOK_SECRET),
+            "test_mode": LEMON_SQUEEZY_TEST_MODE,
+            "missing_variants": lemonsqueezy_missing_variants(),
+        },
         "stripe": {
             "configured": bool(STRIPE_SECRET_KEY),
             "webhook_configured": bool(STRIPE_WEBHOOK_SECRET),
-            "methods": methods,
         },
+        "methods": methods,
         "checkout_available": any(item["available"] for item in methods) or PAYMENT_TEST_MODE,
         "production_ready": payment_production_ready(),
         "server_validation": True,
@@ -4797,17 +5076,24 @@ def open_delivery_folder(
 def payment_config() -> dict:
     provider = payment_provider()
     methods = payment_methods_config()
+    webhook_configured = (
+        bool(LEMON_SQUEEZY_WEBHOOK_SECRET)
+        if provider == "lemonsqueezy"
+        else bool(STRIPE_WEBHOOK_SECRET) if provider == "stripe" else False
+    )
+    configured = provider in {"lemonsqueezy", "stripe"}
     return {
         "provider": provider,
-        "processor": "stripe" if provider == "stripe" else "demo",
-        "configured": provider == "stripe",
+        "processor": provider,
+        "configured": configured,
         "production_ready": payment_production_ready(),
         "requires_login": True,
         "checkout_available": any(item["available"] for item in methods) or (provider == "demo" and PAYMENT_TEST_MODE),
-        "provider_label": "Stripe" if provider == "stripe" else "Demo",
+        "provider_label": "Lemon Squeezy" if provider == "lemonsqueezy" else "Stripe" if provider == "stripe" else "Demo",
         "payment_methods": methods,
-        "test_mode": PAYMENT_TEST_MODE,
-        "webhook_configured": bool(STRIPE_WEBHOOK_SECRET),
+        "test_mode": LEMON_SQUEEZY_TEST_MODE if provider == "lemonsqueezy" else PAYMENT_TEST_MODE,
+        "webhook_configured": webhook_configured,
+        "missing_variants": lemonsqueezy_missing_variants() if provider == "lemonsqueezy" else [],
         "currency": "USD",
         "version": APP_VERSION,
         "plans": [{"id": key, **value} for key, value in PAYMENT_PLANS.items()],
@@ -4888,25 +5174,38 @@ def create_checkout(payload: CheckoutCreate, request: Request, user: dict = Depe
     if "@" not in payload.customer_email:
         raise HTTPException(status_code=400, detail={"code": "EMAIL_INVALID", "message": "A valid customer email is required."})
     if plan.get("kind") == "contact":
-        raise HTTPException(status_code=400, detail={"code": "SALES_REQUIRED", "message": "Enterprise plans require a sales consultation."})
+        raise HTTPException(status_code=400, detail={"code": "CONTACT_SALES", "message": "Enterprise plans require a sales quote."})
     if plan.get("amount_cents", 0) <= 0:
         raise HTTPException(status_code=400, detail={"code": "FREE_PLAN", "message": "The Free plan does not require checkout."})
 
     method = _payment_method(payload.payment_method)
     provider = payment_provider()
-    if provider != "stripe" and not PAYMENT_TEST_MODE:
+    if provider == "demo" and not PAYMENT_TEST_MODE:
         raise HTTPException(status_code=503, detail={
             "code": "PAYMENT_NOT_CONFIGURED",
-            "message": "Stripe is not configured. Add STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET to the server environment.",
+            "message": "A production payment provider is not configured.",
         })
 
     payment_number = "PAY-" + datetime.now(timezone.utc).strftime("%Y%m%d") + "-" + secrets.token_hex(4).upper()
-    base_url = PUBLIC_BASE_URL or (request.headers.get("origin") or str(request.base_url).rstrip("/"))
+    base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
     session_id = ""
     checkout_url = ""
-    billing_model = "recurring" if payload.payment_method == "card" and plan.get("kind") == "subscription" else "prepaid"
+    billing_model = "recurring" if plan.get("kind") == "subscription" else "prepaid"
 
-    if provider == "stripe":
+    if provider == "lemonsqueezy":
+        try:
+            session_id, checkout_url = _lemonsqueezy_create_checkout(
+                payload.plan_id, plan, payload, payment_number, base_url
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Lemon Squeezy checkout creation failed plan=%s", payload.plan_id)
+            raise HTTPException(status_code=502, detail={
+                "code": "LEMON_SQUEEZY_CHECKOUT_FAILED",
+                "message": f"Lemon Squeezy could not create the checkout: {exc}",
+            }) from exc
+    elif provider == "stripe":
         try:
             import stripe
             stripe.api_key = STRIPE_SECRET_KEY
@@ -4915,6 +5214,8 @@ def create_checkout(payload: CheckoutCreate, request: Request, user: dict = Depe
             )
             success_url = success_url.replace("{PAYMENT_NUMBER}", urllib.parse.quote(payment_number))
             cancel_url = PAYMENT_CANCEL_URL or f"{base_url}/?payment=cancelled"
+            stripe_billing_model = "recurring" if payload.payment_method == "card" and plan.get("kind") == "subscription" else "prepaid"
+            billing_model = stripe_billing_model
             mode = "subscription" if billing_model == "recurring" else "payment"
             product_description = f"{plan['credits']:,} DA Credits"
             if billing_model == "prepaid" and plan.get("kind") == "subscription":
@@ -4988,7 +5289,7 @@ def create_checkout(payload: CheckoutCreate, request: Request, user: dict = Depe
         "provider": provider,
         "payment_method": payload.payment_method,
         "billing_model": billing_model,
-        "test_mode": PAYMENT_TEST_MODE,
+        "test_mode": LEMON_SQUEEZY_TEST_MODE if provider == "lemonsqueezy" else PAYMENT_TEST_MODE,
     }
 
 
@@ -5016,6 +5317,141 @@ def payment_status(payment_number: str = Query(...), user: dict = Depends(requir
     if row is None:
         raise HTTPException(status_code=404, detail={"code": "PAYMENT_NOT_FOUND", "message": "Payment order was not found."})
     return dict(row)
+
+
+@app.post("/api/payments/lemonsqueezy/webhook")
+async def lemonsqueezy_webhook(request: Request):
+    if not lemonsqueezy_configured() or not LEMON_SQUEEZY_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="Lemon Squeezy webhook is not configured.")
+    raw_payload = await request.body()
+    signature = request.headers.get("x-signature", "")
+    if not _lemonsqueezy_webhook_signature_valid(raw_payload, signature):
+        raise HTTPException(status_code=400, detail="Invalid Lemon Squeezy webhook signature.")
+    try:
+        event = json.loads(raw_payload.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid Lemon Squeezy webhook JSON.") from exc
+
+    meta, data, attrs = _lemonsqueezy_validate_event(event)
+    event_name = str(meta.get("event_name") or request.headers.get("x-event-name") or "").strip()
+    if not event_name:
+        raise HTTPException(status_code=400, detail="Missing Lemon Squeezy event name.")
+    event_id = _lemonsqueezy_event_id(event_name, raw_payload)
+    custom = _lemonsqueezy_custom_data(event)
+    payment_number = str(custom.get("payment_number") or "").strip()
+    object_id = str(data.get("id") or "").strip()
+    subscription_id = _lemonsqueezy_subscription_id(data, attrs)
+    period_end = _lemonsqueezy_period_end(attrs)
+
+    if event_name == "order_created":
+        if payment_number and str(attrs.get("status") or "").lower() == "paid":
+            # order_created means Lemon Squeezy accepted the order. It is the
+            # authoritative fulfillment event for one-time purchases and is
+            # emitted alongside subscription_created for subscriptions.
+            mark_payment_paid(
+                payment_number,
+                provider_session_id=object_id,
+                provider_payment_id=subscription_id or object_id,
+                provider_event_id=event_id,
+                period_end=period_end,
+            )
+    elif event_name == "subscription_created":
+        if payment_number:
+            mark_payment_paid(
+                payment_number,
+                provider_session_id=str(attrs.get("order_id") or object_id),
+                provider_payment_id=subscription_id or object_id,
+                provider_event_id=event_id,
+                period_end=period_end,
+            )
+    elif event_name in {"subscription_updated", "subscription_resumed", "subscription_unpaused"}:
+        status = str(attrs.get("status") or "active").strip().lower() or "active"
+        if status not in {"active", "on_trial", "paused", "past_due", "unpaid", "cancelled", "expired"}:
+            status = "active"
+        set_subscription_status(
+            subscription_id or object_id,
+            status,
+            event_id,
+            {"event": event_name, "renews_at": attrs.get("renews_at"), "ends_at": attrs.get("ends_at")},
+            provider="lemonsqueezy",
+            period_end=period_end,
+        )
+    elif event_name == "subscription_cancelled":
+        set_subscription_status(
+            subscription_id or object_id,
+            "cancelled",
+            event_id,
+            {"ends_at": attrs.get("ends_at"), "cancelled": attrs.get("cancelled")},
+            provider="lemonsqueezy",
+            period_end=period_end,
+        )
+    elif event_name == "subscription_expired":
+        set_subscription_status(
+            subscription_id or object_id,
+            "expired",
+            event_id,
+            {"ends_at": attrs.get("ends_at")},
+            provider="lemonsqueezy",
+            period_end=period_end,
+        )
+    elif event_name == "subscription_paused":
+        set_subscription_status(
+            subscription_id or object_id,
+            "paused",
+            event_id,
+            {"pause": attrs.get("pause")},
+            provider="lemonsqueezy",
+            period_end=period_end,
+        )
+    elif event_name == "subscription_payment_success":
+        billing_reason = str(attrs.get("billing_reason") or "").strip().lower()
+        if billing_reason == "renewal":
+            mark_subscription_cycle_paid(
+                subscription_id,
+                event_id,
+                invoice_id=object_id,
+                payment_number=payment_number,
+                period_end=period_end,
+                provider="lemonsqueezy",
+            )
+    elif event_name == "subscription_payment_failed":
+        set_subscription_status(
+            subscription_id,
+            "past_due",
+            event_id,
+            {"invoice_id": object_id, "billing_reason": attrs.get("billing_reason")},
+            provider="lemonsqueezy",
+            period_end=period_end,
+        )
+    elif event_name == "subscription_payment_recovered":
+        set_subscription_status(
+            subscription_id,
+            "active",
+            event_id,
+            {"invoice_id": object_id, "billing_reason": attrs.get("billing_reason")},
+            provider="lemonsqueezy",
+            period_end=period_end,
+        )
+    elif event_name in {"order_refunded", "subscription_payment_refunded"}:
+        # Record the provider state for audit. Credits are not automatically
+        # clawed back because they may already have been consumed; administrators
+        # can review/refund entitlements explicitly from the payment center.
+        def operation(db):
+            row = None
+            if payment_number:
+                row = db.execute("SELECT id FROM payment_orders WHERE payment_number=?", (payment_number,)).fetchone()
+            if row is None and subscription_id:
+                row = db.execute(
+                    "SELECT id FROM payment_orders WHERE provider='lemonsqueezy' AND provider_payment_id=? ORDER BY id DESC LIMIT 1",
+                    (subscription_id,),
+                ).fetchone()
+            payment_order_id = row["id"] if row else None
+            db.execute(
+                "INSERT OR IGNORE INTO payment_events (payment_order_id,provider_event_id,event_type,payload_json,created_at) VALUES (?,?,?,?,?)",
+                (payment_order_id, event_id, "payment.refunded", json.dumps({"event": event_name, "object_id": object_id}), utc_now()),
+            )
+        run_db_write(operation)
+    return {"received": True, "provider": "lemonsqueezy", "event": event_name}
 
 
 @app.post("/api/payments/stripe/webhook")
@@ -5122,7 +5558,7 @@ def activate_license(license_key: str, device_id: str = Query(...), customer_ema
 def run_enterprise_acceptance() -> dict:
     checks=[]
     def add(cid,name,ok,detail): checks.append({"id":cid,"name":name,"status":"PASS" if ok else "FAIL","detail":detail})
-    add("V28-001","版本信息",APP_VERSION=="46.0.0",f"Backend version {APP_VERSION}")
+    add("V28-001","版本信息",APP_VERSION=="46.0.1",f"Backend version {APP_VERSION}")
     try:
         with get_db() as db:
             tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}

@@ -1,3 +1,14 @@
+## V46.0.1 - Lemon Squeezy Production Payment Channel
+
+- Added Lemon Squeezy as the primary production payment provider.
+- Added secure checkout creation using Store and Variant IDs.
+- Added HMAC-SHA256 webhook signature verification and replay-safe idempotency.
+- Added order settlement, AI Credits delivery, license activation, subscription renewal, cancellation grace-period, and expiration handling.
+- Added production readiness checks that block live checkout when the webhook secret or required Variant ID is missing.
+- Preserved Stripe as a compatibility fallback without changing the existing stable workspace/navigation/pricing structure.
+- Updated payment configuration UI, deployment templates, documentation, and production frontend assets.
+- Backend regression suite: 158 passed, 9 skipped. Frontend production build: passed.
+
 ## V33.8.4
 
 - Added Enterprise Workspace Home entry and clickable brand navigation.

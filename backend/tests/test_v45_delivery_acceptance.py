@@ -68,7 +68,7 @@ def test_health_capabilities_proxy_and_unconfigured_states(client: TestClient):
     health = client.get("/api/health")
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
-    assert health.json()["version"] == "46.0.0"
+    assert health.json()["version"] == "46.0.1"
 
     capabilities = client.get("/api/capabilities")
     assert capabilities.status_code == 200

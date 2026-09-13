@@ -30,28 +30,34 @@ Create a Google Identity Services web client. Put `GOOGLE_CLIENT_ID`, `GOOGLE_CL
 
 Set `TRANSLATION_PROVIDER` to `openai`, `deepseek`, or `none`. OpenAI and DeepSeek profiles are independent, so both sets of variables may be prepared at once. Keys remain backend-only. If no key is present, capability and settings responses report only `configured=false`.
 
-## Stripe payments
+## Payments
 
-Stripe Checkout is the only production payment processor. Configure:
+Lemon Squeezy is the preferred production processor. Configure the API key, Store ID, signing secret and one Variant ID for every paid plan/credit pack. Stripe remains a fallback only when Lemon Squeezy is not configured.
 
 ```env
-PAYMENT_TEST_MODE=false
-STRIPE_SECRET_KEY=
-STRIPE_WEBHOOK_SECRET=
-STRIPE_CARD_ENABLED=true
-STRIPE_ALIPAY_ENABLED=true
-STRIPE_WECHAT_PAY_ENABLED=true
-PAYMENT_SUCCESS_URL=https://docai365.com/?payment=success&payment_number={PAYMENT_NUMBER}&session_id={CHECKOUT_SESSION_ID}
-PAYMENT_CANCEL_URL=https://docai365.com/?payment=cancelled
+LEMON_SQUEEZY_API_KEY=
+LEMON_SQUEEZY_STORE_ID=
+LEMON_SQUEEZY_WEBHOOK_SECRET=
+LEMON_SQUEEZY_TEST_MODE=false
+LEMON_SQUEEZY_VARIANT_STARTER_MONTHLY=
+LEMON_SQUEEZY_VARIANT_STARTER_YEARLY=
+LEMON_SQUEEZY_VARIANT_PROFESSIONAL_MONTHLY=
+LEMON_SQUEEZY_VARIANT_PROFESSIONAL_YEARLY=
+LEMON_SQUEEZY_VARIANT_BUSINESS_MONTHLY=
+LEMON_SQUEEZY_VARIANT_BUSINESS_YEARLY=
+LEMON_SQUEEZY_VARIANT_CREDITS_1000=
+LEMON_SQUEEZY_VARIANT_CREDITS_5000=
+LEMON_SQUEEZY_VARIANT_CREDITS_20000=
+PAYMENT_SUCCESS_URL=https://docai365.com/?payment=success&payment_number={PAYMENT_NUMBER}
 ```
 
-Webhook endpoint:
+Lemon Squeezy webhook endpoint:
 
 ```text
-https://api.docai365.com/api/payments/stripe/webhook
+https://api.docai365.com/api/payments/lemonsqueezy/webhook
 ```
 
-Subscribe to the events listed in `PAYMENT_SETUP_CN.md`. Payment method availability still depends on the Stripe account country, currency and Dashboard approval.
+See `PAYMENT_SETUP_CN.md` for the required events and the test/live checklist.
 
 ## Render / Railway
 

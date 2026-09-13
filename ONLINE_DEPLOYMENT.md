@@ -29,32 +29,21 @@ Version: Document Automation AI V46.0.0
 
 Fill OpenAI and/or DeepSeek variables. Select the active provider with `TRANSLATION_PROVIDER`. Test each provider separately with a short request before accepting document workloads.
 
-## 5. Stripe
+## 5. Lemon Squeezy payment
 
-1. Complete the Stripe merchant review.
-2. Enable card, Alipay and WeChat Pay when the account is eligible.
-3. Configure `STRIPE_SECRET_KEY` and the three payment-method switches.
-4. Create the webhook endpoint:
-
-   ```text
-   https://api.docai365.com/api/payments/stripe/webhook
-   ```
-
-5. Subscribe to:
+1. Complete the Lemon Squeezy store review and create the subscription/credit-pack variants listed in `PAYMENT_SETUP_CN.md`.
+2. Configure `LEMON_SQUEEZY_API_KEY`, `LEMON_SQUEEZY_STORE_ID`, `LEMON_SQUEEZY_WEBHOOK_SECRET` and every required `LEMON_SQUEEZY_VARIANT_*` variable on the backend.
+3. Create the webhook endpoint:
 
    ```text
-   checkout.session.completed
-   checkout.session.async_payment_succeeded
-   checkout.session.async_payment_failed
-   checkout.session.expired
-   invoice.paid
-   invoice.payment_failed
-   customer.subscription.deleted
+   https://api.docai365.com/api/payments/lemonsqueezy/webhook
    ```
 
-6. Copy the endpoint signing secret to `STRIPE_WEBHOOK_SECRET`.
-7. In Stripe test mode, verify card subscription checkout, Alipay prepaid checkout, WeChat Pay prepaid checkout, cancellation, asynchronous success/failure, webhook signature rejection, recurring invoice credit refresh and duplicate-event idempotency.
-8. Repeat with small real payments before public release.
+4. Subscribe to order and subscription lifecycle events from `PAYMENT_SETUP_CN.md`.
+5. Run Test Mode first and confirm checkout, signature rejection, initial crediting, renewal idempotency, cancellation grace period and expiration.
+6. Confirm `/api/payments/config` returns `provider=lemonsqueezy`, `webhook_configured=true`, `missing_variants=[]`.
+7. Switch `LEMON_SQUEEZY_TEST_MODE=false` and complete a small live payment before public release.
+8. Keep Stripe variables empty unless intentionally using the compatibility fallback.
 
 ## 6. Rollback
 
