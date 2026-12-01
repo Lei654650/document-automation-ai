@@ -2422,6 +2422,9 @@ async def save_upload(upload: UploadFile, folder: Path) -> tuple[str, str, int]:
                 raise HTTPException(status_code=413, detail=f"{original_name} exceeds {MAX_FILE_SIZE_MB} MB.")
             output.write(chunk)
 
+    if total_size == 0:
+        stored_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"{original_name} is empty.")
     return original_name, str(stored_path), total_size
 
 
@@ -3102,7 +3105,9 @@ def _build_workspace_recommendation(analysis: dict) -> dict:
         profile = "scan"
         services = ["ocr", "translation", "conversion"]
         enhancement_services = ["image_recognition", "pdf_rebuild", "layout_recovery", "scan_enhancement", "data_cleanup", "proofreading"]
-        auto_apply_services = ["ocr", "image_recognition", "pdf_rebuild", "layout_recovery", "scan_enhancement", "data_cleanup"]
+        # OCR aliases and structure-changing cleanup are opt-in. Otherwise
+        # turning the OCR switch off could still leave OCR enabled via an alias.
+        auto_apply_services = ["ocr"]
         outputs = ["original", "pdf", "docx", "images"]
         primary_output = "original"
         recommended_layout = "vertical"
@@ -3112,17 +3117,17 @@ def _build_workspace_recommendation(analysis: dict) -> dict:
         profile = "spreadsheet"
         services = ["translation", "conversion"]
         enhancement_services = ["data_cleanup", "enterprise_analysis"]
-        auto_apply_services = ["conversion", "data_cleanup", "enterprise_analysis"]
+        auto_apply_services = ["conversion"]
         outputs = ["original", "xlsx", "csv", "pdf"]
         primary_output = "original"
-        recommended_layout = "columns"
+        recommended_layout = "vertical"
         layout_profile = "industrial"
-        reason = "检测到表格结构，建议保留公式、合并单元格、技术编号与变量，并采用适合逐行核对的布局。"
+        reason = "检测到表格结构，建议在同一单元格内上下对照，保留公式、合并单元格、技术编号和位置。"
     elif presentation:
         profile = "presentation"
         services = ["translation", "conversion"]
         enhancement_services = ["data_cleanup"]
-        auto_apply_services = ["conversion", "data_cleanup"]
+        auto_apply_services = ["conversion"]
         outputs = ["original", "pptx", "pdf"]
         primary_output = "original"
         recommended_layout = "vertical"
@@ -3132,7 +3137,7 @@ def _build_workspace_recommendation(analysis: dict) -> dict:
         profile = "document"
         services = ["translation", "conversion"]
         enhancement_services = ["data_cleanup", "layout_recovery"]
-        auto_apply_services = ["conversion", "data_cleanup", "layout_recovery"]
+        auto_apply_services = ["conversion"]
         outputs = ["original", "pdf", "docx"]
         primary_output = "original"
         recommended_layout = "vertical"
@@ -3142,7 +3147,7 @@ def _build_workspace_recommendation(analysis: dict) -> dict:
         profile = "mixed" if mixed_inputs else "document"
         services = ["translation", "conversion"]
         enhancement_services = ["data_cleanup"]
-        auto_apply_services = ["conversion", "data_cleanup"]
+        auto_apply_services = ["conversion"]
         outputs = ["original", "pdf"] if mixed_inputs else ["original", "docx", "pdf", "txt"]
         primary_output = "original"
         recommended_layout = "vertical"
@@ -3243,6 +3248,7 @@ def _build_workspace_recommendation(analysis: dict) -> dict:
     routing = provider_settings.get("routing") or {}
 
     output_warnings = compatibility["warnings"]
+    ocr = ocr_capability()
 
     return {
         "profile": profile,
@@ -3299,7 +3305,8 @@ def _build_workspace_recommendation(analysis: dict) -> dict:
         "primary_provider": routing.get("primary_provider") or provider_capability.get("provider") or "",
         "backup_provider": routing.get("backup_provider") or "",
         "auto_failover": routing.get("auto_failover", True),
-        "ocr_available": ocr_capability().available,
+        "ocr_available": ocr.available,
+        "ocr_installed_languages": list(ocr.languages),
     }
 
 
@@ -3329,6 +3336,8 @@ async def analyze_workspace_uploads(
                     if total_size > MAX_FILE_SIZE:
                         raise HTTPException(status_code=413, detail=f"{original_name} exceeds {MAX_FILE_SIZE_MB} MB.")
                     output.write(chunk)
+            if total_size == 0:
+                raise HTTPException(status_code=400, detail=f"{original_name} is empty.")
             if suffix in ARCHIVE_SUFFIXES:
                 archive_file_count += 1
                 expanded = _safe_extract_archive(stored_path, temp_root / f"expanded-{index}")

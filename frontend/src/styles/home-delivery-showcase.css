@@ -1,0 +1,186 @@
+.home-sample-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 14px;
+  padding-block: 6px;
+  color: #244fc2;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  font-weight: 750;
+}
+
+.home-delivery {
+  width: min(calc(100% - 36px), 1260px);
+  margin: 0 auto clamp(36px, 6vw, 82px);
+  padding: clamp(20px, 4vw, 50px);
+  border: 1px solid #dbe5f3;
+  border-radius: 24px;
+  background: linear-gradient(140deg, #f2f6ff, #fff 75%);
+  color: #152744;
+}
+
+.home-delivery-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(22px, 4vw, 48px);
+}
+
+.home-delivery-label {
+  margin: 0 0 10px;
+  color: #244fc2;
+  font-size: .86rem;
+  font-weight: 800;
+  letter-spacing: .035em;
+}
+
+.home-delivery h2 {
+  margin: 0;
+  font-size: clamp(1.65rem, 3vw, 2.6rem);
+  line-height: 1.16;
+  text-wrap: balance;
+}
+
+.home-delivery-intro, .home-delivery-formats p {
+  margin: 10px 0 0;
+  color: #4a5b74;
+  line-height: 1.6;
+}
+
+.home-delivery-formats {
+  display: grid;
+  gap: 12px;
+  margin: 20px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.home-delivery-formats li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+}
+
+.home-delivery-formats svg { color: #3158c8; margin-top: 2px; }
+.home-delivery-formats p { margin-top: 2px; font-size: .93rem; }
+
+.home-delivery-example {
+  overflow: hidden;
+  margin: 0;
+  border: 1px solid #dbe5f3;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 14px 30px #142b4812;
+}
+
+.home-delivery-example img { display: block; width: 100%; height: auto; }
+.home-delivery-example figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 5px 16px;
+  padding: 10px 14px;
+  color: #485a75;
+  font-size: .88rem;
+  line-height: 1.55;
+}
+
+.home-delivery a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #244fc2;
+  font-weight: 750;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.home-delivery a svg, .home-sample-link svg { flex: none; }
+.home-delivery a:focus-visible, .home-sample-link:focus-visible {
+  outline: 2px solid #244fc2;
+  outline-offset: 4px;
+  border-radius: 2px;
+}
+
+.home-delivery-privacy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: clamp(18px, 4vw, 30px);
+  padding: 14px 16px;
+  border: 1px solid #dbe5f3;
+  border-radius: 12px;
+  background: #f2f6ff;
+}
+
+.home-delivery-privacy > svg { flex: none; color: #3158c8; }
+.home-delivery-privacy p { flex: 1 1 330px; min-width: 0; margin: 0; line-height: 1.6; }
+
+.home-delivery-downloads, .home-delivery-inquiry-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.home-delivery-downloads {
+  padding: 10px 14px 0;
+  font-size: .88rem;
+}
+
+.home-delivery-downloads a, .home-delivery-inquiry-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  min-height: 36px;
+  border: 1px solid #d6e2f8;
+  border-radius: 8px;
+  background: #eef4ff;
+  color: #244fc2;
+  font: inherit;
+  font-weight: 750;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.home-delivery-downloads a:hover, .home-delivery-inquiry-actions button:hover { background: #e3edff; }
+.home-delivery-inquiry-actions button svg { flex: none; }
+
+.home-delivery-inquiry {
+  margin-top: 12px;
+  padding: 12px 16px;
+  border: 1px solid #dbe5f3;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.home-delivery-inquiry summary { cursor: pointer; color: #244fc2; font-weight: 750; }
+.home-delivery-inquiry p { margin: 8px 0; color: #4a5b74; line-height: 1.6; }
+.home-delivery-inquiry textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 10px;
+  resize: vertical;
+  border: 1px solid #dbe5f3;
+  border-radius: 8px;
+  background: #f7faff;
+  color: #263956;
+  font: inherit;
+  line-height: 1.5;
+}
+.home-delivery-inquiry-actions { margin-top: 8px; font-size: .88rem; color: #4a5b74; }
+.home-delivery-inquiry :is(summary, textarea, button):focus-visible {
+  outline: 2px solid #244fc2;
+  outline-offset: 3px;
+}
+
+@media (max-width: 760px) {
+  .home-delivery-grid { grid-template-columns: minmax(0, 1fr); }
+  .home-delivery { border-radius: 16px; }
+}

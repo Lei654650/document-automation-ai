@@ -19,6 +19,7 @@ def test_scan_recommendation_enables_ocr_and_exposes_all_outputs():
     assert recommendation["compatible_outputs"][:3] == ["original", "pdf", "docx"]
     assert {"xlsx", "pptx", "md", "html", "txt", "csv", "json", "xml"} <= set(recommendation["compatible_outputs"])
     assert recommendation["ocr_required"] is True
+    assert recommendation["auto_apply_services"] == ["ocr"]
     assert recommendation["estimated_seconds"] > 0
     assert recommendation["estimated_credits"] > 0
     assert recommendation["quality_score"] >= 86
@@ -37,6 +38,8 @@ def test_spreadsheet_recommendation_is_provider_neutral():
     )
 
     assert recommendation["profile"] == "spreadsheet"
+    assert recommendation["recommended_layout"] == "vertical"
+    assert recommendation["auto_apply_services"] == ["conversion"]
     assert "xlsx" in recommendation["compatible_outputs"]
     assert recommendation["provider_strategy"] == "provider-neutral"
     assert recommendation["recommended_target_language"] == "zh"

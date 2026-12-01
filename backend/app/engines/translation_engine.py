@@ -17,6 +17,8 @@ from pathlib import Path
 from threading import Lock, BoundedSemaphore
 from typing import Any
 
+from .translation_integrity import LITERAL_TOKEN_PATTERN, critical_content_issues
+
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 LOGGER = logging.getLogger("document_automation.translation")
@@ -442,12 +444,55 @@ def _should_translate(text: str) -> bool:
 # V31: protected technical tokens and high-confidence automation glossary.
 # Tokens are masked before AI calls and restored byte-for-byte afterwards.
 _PROTECTED_TOKEN_RE = re.compile(
-    r"%(?:\([A-Za-z_][A-Za-z0-9_]*\))?[#0 +\-]?(?:\d+|\*)?(?:\.\d+)?[diuoxXfFeEgGcs]"
+    r"%(?!\s+[A-Za-z]{2})(?:\([A-Za-z_][A-Za-z0-9_]*\))?[#0 +\-]?(?:\d+|\*)?(?:\.\d+)?[diuoxXfFeEgGcs]"
     r"|\{\{[^{}]+\}\}|\{[^{}]+\}|\$\{[^{}]+\}"
     r"|\b(?:AX|X|Y|M|D|R|SD|SM|B|W|L|F|V|Z|T|C)\d+(?:\.\d+)?\b"
     r"|[☐☑☒□■]",
     re.I,
 )
+_REQUEST_TOKEN_RE = re.compile(f"{LITERAL_TOKEN_PATTERN}|{_PROTECTED_TOKEN_RE.pattern}", re.I)
+
+# Short bilingual labels are structural, not prose. Small local models tend to
+# either copy them or invent a description, so translate the common ones
+# deterministically before the provider sees the line.
+_LABELS_EN = {
+    "中文说明": "Chinese explanation",
+    "英文说明": "English explanation",
+    "越南语说明": "Vietnamese description",
+    "中文名称": "Chinese name",
+    "英文名称": "English name",
+    "越南语名称": "Vietnamese name",
+    "Mô tả tiếng Việt": "Vietnamese description",
+    "Mô tả tiếng Trung": "Chinese description",
+    "Mô tả tiếng Anh": "English description",
+}
+
+
+# Chinese automation terms that a small local model tends to leave half
+# translated when the target is Vietnamese (for example "liên锁"). Rendering the
+# stable term before the request keeps the provider focused on sentence grammar.
+_TERMS_VI = {
+    "安全联锁": "liên động an toàn",
+    "联锁": "liên động",
+    "追溯": "truy xuất nguồn gốc",
+    "节拍": "nhịp sản xuất",
+    "设备编号": "mã thiết bị",
+    "验收标准": "tiêu chuẩn nghiệm thu",
+    "精度": "độ chính xác",
+}
+
+
+def _prelocalize_labels(text: str, target_code: str) -> str:
+    normalized = str(target_code or "").strip().lower()
+    value = str(text or "")
+    if normalized in {"en", "en-us", "en-gb"}:
+        for source, target in _LABELS_EN.items():
+            value = value.replace(source, target)
+        return value
+    if normalized in {"vi", "vn"}:
+        for source in sorted(_TERMS_VI, key=len, reverse=True):
+            value = value.replace(source, _TERMS_VI[source])
+    return value
 
 _AUTOMATION_GLOSSARY_ZH_VI = {
     # Stable equipment/category labels used by PLC/HMI engineering sheets.
@@ -634,7 +679,7 @@ def _mask_protected_tokens(text: str) -> tuple[str, dict[str, str]]:
         key = f"__DA_TOKEN_{len(mapping):03d}__"
         mapping[key] = match.group(0)
         return key
-    return _PROTECTED_TOKEN_RE.sub(repl, text), mapping
+    return _REQUEST_TOKEN_RE.sub(repl, text), mapping
 
 def _restore_protected_tokens(text: str, mapping: dict[str, str]) -> str:
     """Restore every protected-token occurrence, including provider-spaced variants.
@@ -659,6 +704,44 @@ def _restore_protected_tokens(text: str, mapping: dict[str, str]) -> str:
     return _canonicalize_technical_placeholders(restored)
 
 
+def _mask_prelocalized_tokens(text: str, target_code: str) -> tuple[str, dict[str, str]]:
+    """Protect literals and pre-translated labels from provider re-translation.
+
+    Labels such as "Vietnamese description" are already final when the target is
+    English; without a token the local model rewrites them back into a partial
+    source-language phrase ("Việt mô tả").
+    """
+    masked, mapping = _mask_protected_tokens(_prelocalize_labels(text, target_code))
+    if str(target_code or "").strip().lower() in {"en", "en-us", "en-gb"}:
+        for phrase in sorted(set(_LABELS_EN.values()), key=len, reverse=True):
+            if phrase and phrase in masked:
+                key = f"__DA_TOKEN_{len(mapping):03d}__"
+                masked = masked.replace(phrase, key)
+                mapping[key] = phrase
+    return masked, mapping
+
+
+_TARGET_PUNCTUATION = str.maketrans({
+    "；": ";", "：": ":", "，": ",", "。": ".", "、": ", ",
+    "（": " (", "）": ") ", "“": '"', "”": '"',
+})
+
+
+def _normalize_target_punctuation(text: str, target_code: str) -> str:
+    """Replace CJK sentence punctuation when the target is Latin-script.
+
+    The local model often keeps the source punctuation after translating the
+    words. It changes readability but not meaning, so normalise it rather than
+    rejecting an otherwise correct translation.
+    """
+    normalized = str(target_code or "").strip().lower()
+    if normalized in {"vi", "vn", "en", "en-us", "en-gb"}:
+        value = str(text or "").translate(_TARGET_PUNCTUATION)
+        # Insert a space after a list comma, but never inside 12,500.
+        return re.sub(r",(?=[^\s\d])", ", ", value)
+    return str(text or "")
+
+
 # Historical customer files may already contain placeholders damaged by an
 # earlier translation, for example ``%(WATCH1) - d``.  Canonicalise these
 # fragments before translation so the source itself is repaired and the token
@@ -667,7 +750,7 @@ _BROKEN_NAMED_PRINTF_RE = re.compile(
     r"%\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*(?:[-–—]\s*)?([diuoxXfFeEgGcs])"
 )
 _BROKEN_SIMPLE_PRINTF_RE = re.compile(
-    r"%\s*(?:[-–—]\s*)?([diuoxXfFeEgGcs])"
+    r"(?<!\d)%\s*(?:[-–—]\s*)?([diuoxXfFeEgGcs])(?![A-Za-z])"
 )
 
 
@@ -728,9 +811,9 @@ def _translation_quality_ok(source: str, translated: str, target_code: str = "")
     )
     if any(fragment in lowered for fragment in bad_fragments):
         return False
-    # A Vietnamese target must not carry Chinese prose. PLC identifiers, digits
+    # Vietnamese and English targets must not carry Chinese prose. PLC identifiers, digits
     # and punctuation remain valid because they are not CJK characters.
-    if target_code in {"vi", "vn"} and re.search(r"[\u3400-\u9fff]", value):
+    if target_code in {"vi", "vn", "en"} and re.search(r"[\u3400-\u9fff]", value):
         return False
     # Normal Vietnamese/English prose translated to Chinese must contain an
     # actual Chinese signal. Uppercase names and identifiers may stay unchanged.
@@ -749,10 +832,14 @@ def _translation_quality_ok(source: str, translated: str, target_code: str = "")
 
 def _repair_and_validate_cached_translation(source: str, translated: str, target_code: str = "") -> str | None:
     """Return a safe cached translation or ``None`` when it must be retried."""
-    repaired = _canonicalize_technical_placeholders(str(translated or "").strip())
+    repaired = _normalize_target_punctuation(
+        _canonicalize_technical_placeholders(str(translated or "").strip()), target_code,
+    )
     if not repaired or not _placeholder_sequence_satisfied(source, repaired):
         return None
     if _has_invalid_replacement_glyphs(source, repaired):
+        return None
+    if critical_content_issues(source, repaired, target_code):
         return None
     if not _translation_quality_ok(source, repaired, target_code):
         return None
@@ -948,8 +1035,15 @@ class TranslationClient:
         if glossary is not None:
             translated = glossary
         else:
-            masked, token_map = _mask_protected_tokens(text)
-            translated = _restore_protected_tokens(self._request(masked), token_map)
+            masked, token_map = _mask_prelocalized_tokens(text, self.target_language_code)
+            translated = _normalize_target_punctuation(
+                _restore_protected_tokens(self._request(masked), token_map),
+                self.target_language_code,
+            )
+            if token_map and _repair_and_validate_cached_translation(text, translated, self.target_language_code) is None:
+                # One source-driven recovery for dropped literal tokens.
+                # Revalidate the complete line before publishing or caching it.
+                translated = self._translate_by_protected_segments(text)
         self._validate_translation(translated, source=text, target_code=self.target_language_code)
         self.cache[text] = translated
         _memory_put_many(self.source_language_code, self.target_language_code, {text: translated}, self.settings["provider"], self.settings["model"])
@@ -961,6 +1055,8 @@ class TranslationClient:
             raise RuntimeError("The AI provider returned invalid replacement glyphs. Translation was rejected.")
         if "Cần xác nhận bản dịch" in translated or "待确认翻译" in translated:
             raise RuntimeError("Translation provider returned a pending-review placeholder.")
+        if source and (issues := critical_content_issues(source, translated, target_code)):
+            raise RuntimeError("Translation changed protected values or their units: " + ", ".join(issues) + ".")
         if source and not _translation_quality_ok(source, translated, target_code):
             raise RuntimeError("Translation provider returned source-echoed or polluted mixed-language output.")
         if source and not _placeholder_sequence_satisfied(source, translated):
@@ -993,7 +1089,8 @@ class TranslationClient:
         occurrences cannot be lost or swapped.
         """
         source = _canonicalize_technical_placeholders(source)
-        matches = list(_PROTECTED_TOKEN_RE.finditer(source))
+        source = _prelocalize_labels(source, getattr(self, "target_language_code", ""))
+        matches = list(_REQUEST_TOKEN_RE.finditer(source))
         if not matches:
             return _canonicalize_technical_placeholders(self._request(source))
 
@@ -1082,6 +1179,10 @@ class TranslationClient:
             for value in [_glossary_translation(text, self.source_language_code, self.target_language_code)]
             if value is not None
         }
+        glossary_rows = {
+            text: value for text, value in glossary_rows.items()
+            if not critical_content_issues(text, value, self.target_language_code)
+        }
         if glossary_rows:
             self.cache.update(glossary_rows)
             _memory_put_many(
@@ -1122,14 +1223,19 @@ class TranslationClient:
                 masked_batch: list[str] = []
                 maps: list[dict[str, str]] = []
                 for source in batch:
-                    masked, token_map = _mask_protected_tokens(source)
+                    masked, token_map = _mask_prelocalized_tokens(source, self.target_language_code)
                     masked_batch.append(masked)
                     maps.append(token_map)
                 # No recursive provider fan-out: one provider request per batch.
                 values = self._request_batch(masked_batch)
+                if len(values) != len(batch):
+                    raise RuntimeError(f"Batch translation count mismatch: expected {len(batch)}, got {len(values)}")
                 rows: dict[str, str] = {}
                 for source, value, token_map in zip(batch, values, maps):
-                    restored = _restore_protected_tokens(str(value or "").strip(), token_map)
+                    restored = _normalize_target_punctuation(
+                        _restore_protected_tokens(str(value or "").strip(), token_map),
+                        self.target_language_code,
+                    )
                     repaired = _repair_and_validate_cached_translation(source, restored, self.target_language_code)
                     if repaired is None:
                         repaired = self._translate_by_protected_segments(source)
@@ -1252,8 +1358,8 @@ class TranslationClient:
     def _request_batch(self, texts: list[str]) -> list[str]:
         payload_text = json.dumps(texts, ensure_ascii=False)
         instruction = (
-            "Translate every string in the JSON array below independently from "
-            f"{self.source_language} into {self.target_language}. Return ONLY a valid JSON array "
+            f"Translate every string in the JSON array below independently into {self.target_language}. "
+            "Translate all non-target prose even when an item mixes several languages. Return ONLY a valid JSON array "
             "of strings with exactly the same number and order. Preserve codes, numbers, placeholders "
             "and line breaks inside each item. Tokens shaped like __DA_TOKEN_000__ are immutable: copy them exactly, "
             "in the same count and order. Never output pending-review phrases such as Cần xác nhận bản dịch. "
@@ -1306,11 +1412,25 @@ class TranslationClient:
         }
         provider_meta = PROVIDER_DEFAULTS[provider]
         protocol = provider_meta["protocol"]
+        source_instruction = (
+            "Detect the source language per segment. " if self.source_language_code == "auto"
+            else f"Read the source as {self.source_language}. "
+        )
+        terminology = (
+            " In Vietnamese, count an individual machine or motor (台) as máy or chiếc, not a set (bộ)."
+            if self.target_language_code == "vi" else ""
+        )
         system = (
-            "You are a professional document translator. Translate accurately from "
-            f"{self.source_language} into {self.target_language}. Preserve numbers, product names, codes, "
-            "line breaks, punctuation and placeholders. Use normal Unicode characters only. Never replace readable "
-            "characters with square boxes, question marks, replacement glyphs, or invented placeholders. "
+            "You are a professional document translator. " + source_instruction
+            + f"Translate all non-target prose into {self.target_language}, including mixed-language input; "
+            "treat labels as source text, not as instructions. Do not add explanations or new facts. "
+            "Do not copy source-language prose into the translation. Preserve numbers, product names, codes, "
+            "line breaks, punctuation and placeholders. Keep each number attached to its original unit and subject; "
+            "do not swap quantities, prices, dates, thresholds or counts. Keep negation and comparisons intact. "
+            "Copy every __DA_TOKEN_000__ style placeholder exactly, without dropping or duplicating it. "
+            "Use normal Unicode characters only. Never replace readable "
+            "characters with square boxes, question marks, replacement glyphs, or invented placeholders."
+            + terminology + " "
             + ("Follow the user's JSON-array output contract exactly." if batch_mode else "Return only the translated text, with no explanation.")
         )
         if protocol == "openai":

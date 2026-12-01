@@ -10,8 +10,12 @@ import GeneralSettingsPanel from './components/settings/GeneralSettingsPanel';
 import HoverSelect from './components/ui/HoverSelect';
 import WorkspaceHeaderTools from './components/workspace/WorkspaceHeaderTools';
 import WorkspaceTopbar from './components/workspace/WorkspaceTopbar';
+import DeliveryShowcase from './components/home/DeliveryShowcase';
+import { isArchiveUpload, UPLOAD_ACCEPT, uploadFileKey, validateUploadSelection } from './utils/upload-selection';
+import { chooseDeliveryDestination } from './utils/delivery-save';
 import './styles/v44-workspace-experience.css';
 import './styles/v45-shared-controls.css';
+import './styles/workspace-upload-validation.css';
 // Local Vite development must use the same-origin /api path so requests go
 // through vite.config.js -> http://127.0.0.1:8000. This prevents a stale
 // production VITE_API_BASE value in a local .env from sending auth requests
@@ -1109,8 +1113,10 @@ function App() {
     [currentUser, setCurrentUser] = useState(null);
   const [files, setFiles] = useState([]),
     [archiveManifests, setArchiveManifests] = useState({}),
-    [archiveInspecting, setArchiveInspecting] = useState(false),
+    [archiveInspectionCount, setArchiveInspectionCount] = useState(0),
+    [uploadIssues, setUploadIssues] = useState([]),
     [services, setServices] = useState([]);
+  const archiveInspecting = archiveInspectionCount > 0;
   const [translationTargets, setTranslationTargets] = useState([]),
     [outputFormats, setOutputFormats] = useState([]);
   const [outputOptions, setOutputOptions] = useState({
@@ -1277,23 +1283,40 @@ function App() {
     }));
   }, [page, preferences]);
   const totalSize = useMemo(() => files.reduce((s, f) => s + f.size, 0), [files]);
-  const fileKey = f => `${f.name}-${f.size}-${f.lastModified || 0}`;
-  const addFiles = async list => {
+  const fileKey = uploadFileKey;
+  const addFiles = async (list, replacing = null) => {
+    const selected = Array.from(list || []);
+    if (!selected.length) return;
     if (!authToken) {
-      setError(document.documentElement.lang.startsWith('zh') ? '请先登录后再上传文件。' : 'Please sign in before uploading files.');
+      setError(uiL('请先登录后再上传文件。', 'Please sign in before uploading files.', 'Vui lòng đăng nhập trước khi tải tệp lên.'));
       setPage('login');
       return;
     }
-    const incoming = [...list];
+    const { accepted: incoming, issues } = validateUploadSelection(
+      replacing ? selected.slice(0, 1) : selected,
+      replacing ? files.filter(f => f !== replacing) : files
+    );
+    setUploadIssues(issues);
     if (!incoming.length) return;
     setError('');
     setFiles(prev => {
-      const seen = new Set(prev.map(fileKey));
-      return [...prev, ...incoming.filter(f => !seen.has(fileKey(f)))];
+      if (replacing) {
+        const otherFiles = prev.filter(file => file !== replacing);
+        const { accepted } = validateUploadSelection(incoming, otherFiles);
+        return accepted.length ? prev.map(file => file === replacing ? accepted[0] : file) : prev;
+      }
+      return [...prev, ...validateUploadSelection(incoming, prev).accepted];
     });
-    const archives = incoming.filter(f => /\.(zip|rar|7z|tar|gz|tgz)$/i.test(f.name) || /\.tar\.gz$/i.test(f.name));
+    if (replacing) {
+      setArchiveManifests(prev => {
+        const next = { ...prev };
+        delete next[fileKey(replacing)];
+        return next;
+      });
+    }
+    const archives = incoming.filter(isArchiveUpload);
     if (!archives.length) return;
-    setArchiveInspecting(true);
+    setArchiveInspectionCount(count => count + 1);
     try {
       for (const archive of archives) {
         const controller = new AbortController();
@@ -1334,13 +1357,12 @@ function App() {
               entries: []
             }
           }));
-          setError(document.documentElement.lang.startsWith('zh') ? `压缩包识别失败：${message}` : `Archive inspection failed: ${message}`);
         } finally {
           clearTimeout(timer);
         }
       }
     } finally {
-      setArchiveInspecting(false);
+      setArchiveInspectionCount(count => count - 1);
     }
   };
   const workspaceFiles = useMemo(() => files.flatMap(file => {
@@ -1355,19 +1377,15 @@ function App() {
     })) : [file];
   }), [files, archiveManifests]);
   const workspaceTotalSize = useMemo(() => workspaceFiles.reduce((sum, file) => sum + Number(file.size || file.size_bytes || 0), 0), [workspaceFiles]);
-  const hasArchiveErrors = useMemo(() => Object.values(archiveManifests).some(manifest => manifest?.error), [archiveManifests]);
+  const hasArchiveErrors = useMemo(() => files.some(file => archiveManifests[fileKey(file)]?.error), [files, archiveManifests]);
   const smartPlan = useMemo(() => smartPlanForFiles(workspaceFiles), [workspaceFiles]);
   useEffect(() => {
-    if (!files.length || !authToken) {
-      setAiInsight(null);
-      setAiInsightError('');
-      setAiAnalyzing(false);
-      return;
-    }
+    setAiInsight(null);
+    setAiInsightError('');
+    setAiAnalyzing(Boolean(files.length && authToken));
+    if (!files.length || !authToken) return;
     const controller = new AbortController();
     const timer = setTimeout(async () => {
-      setAiAnalyzing(true);
-      setAiInsightError('');
       try {
         const body = new FormData();
         files.forEach(file => body.append('files', file));
@@ -1380,6 +1398,7 @@ function App() {
           signal: controller.signal
         });
         const result = await readJson(response);
+        if (controller.signal.aborted) return;
         if (!response.ok) throw new Error(result.detail || 'Document analysis failed');
         setAiInsight(result);
         const recommendation = result.recommendation || {};
@@ -1394,7 +1413,7 @@ function App() {
           profile: recommendation.profile || current.profile
         }));
       } catch (err) {
-        if (err?.name !== 'AbortError') {
+        if (!controller.signal.aborted && err?.name !== 'AbortError') {
           setAiInsight(null);
           setAiInsightError(err.message || 'Document analysis failed');
         }
@@ -1544,6 +1563,7 @@ function App() {
       options: { ...outputOptions, language_mode: translation.language_mode, bilingual_layout: translation.bilingual_layout },
       user_instructions: orderForm.requirements || ''
     };
+    setError('');
     setSubmitting(true);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 900000);
@@ -1730,8 +1750,11 @@ function App() {
     {page === 'order' && <TaskStyleOptions isZh={locale.startsWith('zh')} outputOptions={outputOptions} setOutputOptions={setOutputOptions} />}
     {page === 'home' && <Home t={t} setPage={setPage} locale={locale} authToken={authToken} currentUser={currentUser} />} {page === 'order' && <PageErrorBoundary locale={locale} onBack={() => setPage('home')}><OrderCenter {...{
         t,
+        locale,
         files,
         addFiles,
+        uploadIssues,
+        setUploadIssues,
         setFiles,
         totalSize,
         services,
@@ -1814,148 +1837,237 @@ function Home({
 }) {
   const zh = String(locale).startsWith('zh');
   const vi = locale === 'vi';
+  const tr = (chinese, english, vietnamese) => zh ? chinese : vi ? vietnamese : english;
+  const includedLabel = tr('已包含', 'Included', 'Đã bao gồm');
+  const customLabel = tr('按需定制', 'Custom', 'Theo yêu cầu');
+  const unlimitedLabel = tr('不限量', 'Unlimited', 'Không giới hạn');
+  const salesLabel = tr('联系销售', 'Contact sales', 'Liên hệ tư vấn');
+  const contractLabel = tr('合约定制', 'Contract', 'Theo hợp đồng');
   const [billing, setBilling] = useState('monthly');
   const [faqOpen, setFaqOpen] = useState(0);
   const plans = [{
     id: 'free',
     name: 'Free',
     icon: ShieldCheck,
-    tag: zh ? '体验核心能力' : 'Explore core capabilities',
+    tag: tr('体验核心能力', 'Explore core capabilities', 'Trải nghiệm các tính năng chính'),
     monthly: '$0',
     yearly: '$0',
-    equivalent: zh ? '永久免费' : 'Forever free',
-    cta: zh ? '免费开始' : 'Start free'
+    equivalent: tr('免费套餐', 'Free tier', 'Gói miễn phí'),
+    cta: tr('免费开始', 'Start free', 'Bắt đầu miễn phí')
   }, {
     id: 'starter',
     name: 'Starter',
     icon: Sparkles,
-    tag: zh ? '个人与轻量工作' : 'Individuals and light work',
+    tag: tr('个人与轻量工作', 'Individuals and light work', 'Cá nhân và nhu cầu cơ bản'),
     monthly: '$19',
     yearly: '$190',
-    equivalent: zh ? '约 $15.8 / 月' : 'About $15.8 / mo',
-    cta: zh ? '选择 Starter' : 'Choose Starter'
+    equivalent: tr('年付约 $15.8 / 月', 'About $15.8 / mo when billed annually', 'Khoảng $15.8/tháng khi trả theo năm'),
+    cta: tr('选择 Starter', 'Choose Starter', 'Chọn Starter')
   }, {
     id: 'professional',
     name: 'Professional',
     icon: Star,
-    tag: zh ? '专业团队的首选' : 'Best for professional teams',
+    tag: tr('适合专业团队', 'For professional teams', 'Dành cho nhóm chuyên môn'),
     monthly: '$59',
     yearly: '$590',
-    equivalent: zh ? '约 $49.2 / 月' : 'About $49.2 / mo',
-    cta: zh ? '当前选择' : 'Choose Professional',
+    equivalent: tr('年付约 $49.2 / 月', 'About $49.2 / mo when billed annually', 'Khoảng $49.2/tháng khi trả theo năm'),
+    cta: tr('选择 Professional', 'Choose Professional', 'Chọn Professional'),
     popular: true
   }, {
     id: 'business',
     name: 'Business',
     icon: LayoutDashboard,
-    tag: zh ? '企业级业务处理' : 'Enterprise-scale operations',
+    tag: tr('企业级业务处理', 'Enterprise-scale operations', 'Xử lý tài liệu ở quy mô doanh nghiệp'),
     monthly: '$149',
     yearly: '$1,490',
-    equivalent: zh ? '约 $124.2 / 月' : 'About $124.2 / mo',
-    cta: zh ? '选择 Business' : 'Choose Business',
+    equivalent: tr('年付约 $124.2 / 月', 'About $124.2 / mo when billed annually', 'Khoảng $124.2/tháng khi trả theo năm'),
+    cta: tr('选择 Business', 'Choose Business', 'Chọn Business'),
     business: true
   }, {
     id: 'enterprise',
     name: 'Enterprise',
     icon: ShieldCheck,
-    tag: zh ? '安全、合规与部署' : 'Security, compliance and deployment',
-    monthly: zh ? '定制' : 'Custom',
-    yearly: zh ? '定制' : 'Custom',
-    equivalent: zh ? '联系销售获取报价' : 'Contact sales for pricing',
-    cta: zh ? '联系销售' : 'Contact sales'
+    tag: tr('安全、合规与部署', 'Security, compliance and deployment', 'Bảo mật, tuân thủ và triển khai'),
+    monthly: customLabel,
+    yearly: customLabel,
+    equivalent: tr('联系销售获取报价', 'Contact sales for pricing', 'Liên hệ để nhận báo giá'),
+    cta: salesLabel
   }];
   const compare = [{
-    name: zh ? 'DA AI 点数' : 'DA AI credits',
-    desc: zh ? '可用于所有 AI 处理任务' : 'For all AI processing tasks',
+    name: tr('DA AI 点数', 'DA AI credits', 'Điểm DA AI'),
+    desc: tr('可用于所有 AI 处理任务', 'For all AI processing tasks', 'Dùng cho các tác vụ xử lý bằng AI'),
     icon: Sparkles,
-    values: ['500', '2,000', '8,000', '30,000', zh ? '合约定制' : 'Contract']
+    values: ['500', '2,000', '8,000', '30,000', contractLabel]
   }, {
-    name: zh ? 'OCR 能力' : 'OCR capability',
-    desc: zh ? '扫描件识别与文本提取' : 'Scans and text extraction',
+    name: tr('OCR 能力', 'OCR capability', 'Tính năng OCR'),
+    desc: tr('扫描件识别与文本提取', 'Scans and text extraction', 'Nhận dạng bản scan và trích xuất văn bản'),
     icon: ScanText,
-    values: [zh ? '基础 OCR' : 'Basic OCR', zh ? '增强 OCR' : 'Enhanced OCR', 'AI OCR', zh ? '企业 OCR' : 'Enterprise OCR', zh ? '定制 OCR' : 'Custom OCR']
+    values: [tr('基础 OCR', 'Basic OCR', 'OCR cơ bản'), tr('增强 OCR', 'Enhanced OCR', 'OCR nâng cao'), 'AI OCR', tr('企业 OCR', 'Enterprise OCR', 'OCR doanh nghiệp'), tr('定制 OCR', 'Custom OCR', 'OCR theo yêu cầu')]
   }, {
-    name: zh ? 'AI 文档翻译' : 'AI document translation',
-    desc: zh ? '多语言翻译与本地化' : 'Multilingual translation and localization',
+    name: tr('AI 文档翻译', 'AI document translation', 'Dịch tài liệu bằng AI'),
+    desc: tr('多语言翻译与本地化', 'Multilingual translation and localization', 'Dịch và bản địa hóa đa ngôn ngữ'),
     icon: Languages,
-    values: ['—', zh ? 'Starter+' : 'Starter+', zh ? '已包含' : 'Included', zh ? '已包含' : 'Included', zh ? '已包含' : 'Included']
+    values: ['—', 'Starter+', includedLabel, includedLabel, includedLabel]
   }, {
-    name: zh ? '单次任务上传数量' : 'Files per task',
-    desc: zh ? '每次可上传的文件数量' : 'Maximum files in one task',
+    name: tr('单次任务上传数量', 'Files per task', 'Số tệp mỗi tác vụ'),
+    desc: tr('每次可上传的文件数量', 'Maximum files in one task', 'Số tệp tối đa mỗi lần tải lên'),
     icon: CloudUpload,
-    values: ['1', '20', '100', zh ? '不限量' : 'Unlimited', zh ? '按需定制' : 'Custom']
+    values: ['1', '20', '100', unlimitedLabel, customLabel]
   }, {
-    name: zh ? '单文件最大大小' : 'Maximum file size',
-    desc: zh ? '单个文件大小限制' : 'Per-file size limit',
+    name: tr('单文件最大大小', 'Maximum file size', 'Dung lượng tệp tối đa'),
+    desc: tr('单个文件大小限制', 'Per-file size limit', 'Giới hạn dung lượng cho từng tệp'),
     icon: FileText,
-    values: ['10 MB', '50 MB', '200 MB', '500 MB', zh ? '按需定制' : 'Custom']
+    values: ['10 MB', '50 MB', '200 MB', '500 MB', customLabel]
   }, {
-    name: zh ? '输出方式' : 'Output capabilities',
-    desc: zh ? '文档处理后的输出能力' : 'Delivery and output options',
+    name: tr('输出方式', 'Output capabilities', 'Tùy chọn đầu ra'),
+    desc: tr('文档处理后的输出能力', 'Delivery and output options', 'Định dạng và cách bàn giao tài liệu'),
     icon: Download,
-    values: [zh ? '基础转换' : 'Basic conversion', zh ? '智能整理' : 'Smart cleanup', zh ? 'AI 优化 / 模板输出' : 'AI optimization / templates', zh ? '企业级重构' : 'Enterprise reconstruction', zh ? '完全定制' : 'Fully custom']
+    values: [
+      tr('基础转换', 'Basic conversion', 'Chuyển đổi cơ bản'),
+      tr('智能整理', 'Smart cleanup', 'Sắp xếp thông minh'),
+      tr('AI 优化 / 模板输出', 'AI optimization / templates', 'Tối ưu bằng AI / xuất theo mẫu'),
+      tr('企业级重构', 'Enterprise reconstruction', 'Dựng lại bố cục cấp doanh nghiệp'),
+      tr('完全定制', 'Fully custom', 'Tùy chỉnh toàn bộ')
+    ]
   }, {
-    name: zh ? '团队成员' : 'Team members',
-    desc: zh ? '可共享使用的成员数量' : 'Shared workspace members',
+    name: tr('团队成员', 'Team members', 'Thành viên nhóm'),
+    desc: tr('可共享使用的成员数量', 'Shared workspace members', 'Số thành viên dùng chung không gian làm việc'),
     icon: LayoutDashboard,
-    values: ['1', '1', '3', '10', zh ? '不限量' : 'Unlimited']
+    values: ['1', '1', '3', '10', unlimitedLabel]
   }, {
-    name: zh ? '企业知识库' : 'Enterprise knowledge base',
-    desc: zh ? '术语库与知识管理' : 'Glossary and knowledge management',
+    name: tr('企业知识库', 'Enterprise knowledge base', 'Kho tri thức doanh nghiệp'),
+    desc: tr('术语库与知识管理', 'Glossary and knowledge management', 'Quản lý thuật ngữ và tri thức'),
     icon: BookOpen,
-    values: ['—', zh ? 'Professional+' : 'Professional+', zh ? '已包含' : 'Included', zh ? '已包含' : 'Included', zh ? '已包含' : 'Included']
+    values: ['—', 'Professional+', includedLabel, includedLabel, includedLabel]
   }, {
-    name: zh ? 'API 接口' : 'API access',
-    desc: zh ? '系统集成与自动化对接' : 'Automation and system integration',
+    name: tr('API 接口', 'API access', 'Quyền truy cập API'),
+    desc: tr('系统集成与自动化对接', 'Automation and system integration', 'Tích hợp hệ thống và tự động hóa'),
     icon: Code2,
-    values: ['—', zh ? 'Business+' : 'Business+', zh ? 'Business+' : 'Business+', zh ? '已包含' : 'Included', zh ? '已包含' : 'Included']
+    values: ['—', 'Business+', 'Business+', includedLabel, includedLabel]
   }, {
-    name: zh ? '私有部署' : 'Private deployment',
-    desc: zh ? '本地化部署与数据隔离' : 'On-premise deployment and data isolation',
+    name: tr('私有部署', 'Private deployment', 'Triển khai riêng'),
+    desc: tr('本地化部署与数据隔离', 'On-premise deployment and data isolation', 'Triển khai tại chỗ và tách biệt dữ liệu'),
     icon: ShieldCheck,
-    values: ['—', '—', zh ? 'Enterprise' : 'Enterprise', zh ? 'Enterprise' : 'Enterprise', zh ? '已包含' : 'Included']
+    values: ['—', '—', 'Enterprise', 'Enterprise', includedLabel]
   }];
-  const faqs = zh ? [['AI 点数如何计算？', 'AI 点数用于 OCR、翻译、格式转换和智能整理，实际消耗取决于文件大小、页数和处理复杂度。'], ['支持哪些文件格式？', '支持 PDF、Word、Excel、PowerPoint、CSV、TXT、图片和 ZIP 批量文件。'], ['文档数据安全吗？', '文件按订单隔离处理。企业版可提供本地私有部署、权限控制与专属安全方案。'], ['可以立即购买套餐吗？', '当前测试环境仅开放套餐、额度和钱包数据验收，真实支付尚未启用。']] : [['How are AI credits calculated?', 'AI credits cover OCR, translation, conversion and smart organization. Actual usage depends on file size, page count and processing complexity.'], ['Which file formats are supported?', 'PDF, Word, Excel, PowerPoint, CSV, TXT, images and ZIP batches are supported.'], ['Is document data secure?', 'Files are isolated by order. Enterprise plans support on-premise deployment and advanced access controls.'], ['Can I purchase a plan now?', 'The test environment currently supports read-only validation of plans, credits and wallet data. Real payments are not enabled.']];
-  const value = v => {
-    const text = String(v);
-    const included = text === '已包含' || text === 'Included';
-    const upgrade = /Starter\+|Professional\+|Business\+|Enterprise/.test(text);
-    return <span className={`capability-tag ${included ? 'included' : upgrade ? 'upgrade' : 'level'}`}>{text}</span>;
-  };
+  const faqs = [
+    [
+      tr('AI 点数如何计算？', 'How are AI credits calculated?', 'Điểm AI được tính như thế nào?'),
+      tr('实际消耗取决于文件大小、页数和处理复杂度。', 'Usage depends on file size, page count and processing complexity.', 'Số điểm sử dụng tùy vào dung lượng tệp, số trang và độ phức tạp của tác vụ.')
+    ],
+    [
+      tr('支持哪些文件格式？', 'Which file formats are supported?', 'Hỗ trợ những định dạng nào?'),
+      tr('在线工具支持 PDF、Word、Excel、PowerPoint、CSV、TXT、图片和 ZIP 批量文件。可用操作取决于文件类型。', 'The online tool accepts PDF, Word, Excel, PowerPoint, CSV, TXT, images and ZIP batches. Available actions depend on the file type.', 'Công cụ trực tuyến nhận tệp PDF, Word, Excel, PowerPoint, CSV, TXT, hình ảnh và gói ZIP. Tác vụ khả dụng tùy vào loại tệp.')
+    ],
+    [
+      tr('在线工具与定制交付有什么区别？', 'How is custom delivery different from the online tool?', 'Bàn giao theo yêu cầu khác gì với công cụ trực tuyến?'),
+      tr('在线工具需要上传文件。涉及内部或保密资料时，请先确认分享权限，并单独约定本地处理与收件方式。', 'The online tool requires an upload. For internal or confidential documents, confirm sharing permissions and agree on local processing and transfer before sending files.', 'Công cụ trực tuyến yêu cầu tải tệp lên. Với tài liệu nội bộ hoặc mật, hãy xác nhận quyền chia sẻ và thống nhất cách xử lý cục bộ, chuyển tệp trước khi gửi.')
+    ],
+    [
+      tr('现在可以购买套餐吗？', 'Can I purchase a plan now?', 'Hiện tại có thể mua gói không?'),
+      tr('请以结算页显示的可用付款方式和金额为准。没有可用方式时，请勿付款。', 'Check the available methods and total on the checkout page. Do not pay if no method is available.', 'Hãy xem phương thức thanh toán khả dụng và tổng tiền trên trang thanh toán. Không thanh toán nếu chưa có phương thức khả dụng.')
+    ]
+  ];
+  const workflow = [
+    [CloudUpload, t.stepUpload, tr('上传文件或批量压缩包', 'Upload documents or a ZIP batch', 'Tải tài liệu hoặc gói ZIP lên')],
+    [ScanText, t.stepUnderstand, tr('识别结构、表格、语言与版式', 'Detect structure, tables, language and layout', 'Nhận diện cấu trúc, bảng, ngôn ngữ và bố cục')],
+    [Sparkles, t.stepProcess, tr('按任务执行 OCR、翻译、转换和整理', 'Run OCR, translation, conversion and cleanup as selected', 'Chạy OCR, dịch, chuyển đổi và sắp xếp theo tác vụ đã chọn')],
+    [ShieldCheck, t.stepValidate, tr('检查术语、排版和输出质量', 'Check terminology, layout and output quality', 'Kiểm tra thuật ngữ, bố cục và chất lượng đầu ra')],
+    [Download, t.stepDeliver, tr('生成可下载、可追踪的交付文件', 'Generate downloadable, traceable deliverables', 'Tạo tệp bàn giao có thể tải về và theo dõi')]
+  ];
   return <>
-  <main className="hero v29-hero hero-v304"><div className="hero-copy"><div className="eyebrow"><Sparkles size={15} />{zh ? '企业文档智能平台' : 'Enterprise Document Intelligence'}</div><h1>{t.heroTitle1}<br /><em>{t.heroTitle2}</em></h1><p>{t.heroDesc}</p><div className="hero-actions"><button className="primary-xl" onClick={() => setPage('order')}>{t.start}<ArrowRight /></button><button className="secondary-xl" onClick={() => setPage('dashboard')}><LayoutDashboard />{t.viewWorkspace}</button></div><div className="format-strip"><span>PDF</span><span>WORD</span><span>EXCEL</span><span>PPT</span><span>IMAGE</span></div><div className="trust-line"><CircleCheck />{zh ? '无需安装' : 'No installation'}<CircleCheck />{zh ? '订单隔离' : 'Isolated processing'}<CircleCheck />{zh ? '多语言交付' : 'Multilingual delivery'}</div></div><div className="hero-stage"><div className="glow" /><LiveHeroTask {...{
+  <main className="hero v29-hero hero-v304">
+    <div className="hero-copy">
+      <div className="eyebrow"><Sparkles size={15} />{tr('企业文档智能平台', 'Enterprise Document Intelligence', 'Nền tảng tài liệu thông minh cho doanh nghiệp')}</div>
+      <h1>{t.heroTitle1}<br /><em>{t.heroTitle2}</em></h1>
+      <p>{t.heroDesc}</p>
+      <div className="hero-actions">
+        <button className="primary-xl" onClick={() => setPage('order')}>{t.start}<ArrowRight /></button>
+        <button className="secondary-xl" onClick={() => setPage('dashboard')}><LayoutDashboard />{t.viewWorkspace}</button>
+      </div>
+      <a className="home-sample-link" href="#delivery-sample">{tr('查看中越交付样表', 'View the bilingual sample', 'Xem mẫu bàn giao Trung – Việt')}<ArrowRight size={16} aria-hidden="true" /></a>
+      <div className="format-strip"><span>PDF</span><span>WORD</span><span>EXCEL</span><span>PPT</span><span>{tr('图片', 'IMAGE', 'HÌNH ẢNH')}</span></div>
+      <div className="trust-line">
+        <CircleCheck />{tr('无需安装', 'No installation', 'Không cần cài đặt')}
+        <CircleCheck />{tr('订单隔离', 'Isolated processing', 'Xử lý riêng từng đơn')}
+        <CircleCheck />{tr('多语言交付', 'Multilingual delivery', 'Bàn giao đa ngôn ngữ')}
+      </div>
+    </div>
+    <div className="hero-stage"><div className="glow" /><LiveHeroTask {...{
           zh,
           vi,
           setPage
         }} /></div></main>
-  <section className="logo-cloud-v304"><p>{zh ? '适用于全球文档密集型团队' : 'Built for document-intensive teams worldwide'}</p><div><span>MANUFACTURING</span><span>AUTOMATION</span><span>ENGINEERING</span><span>FINANCE</span><span>LEGAL</span><span>OPERATIONS</span></div></section>
+  <section className="logo-cloud-v304">
+    <p>{tr('适用于全球文档密集型团队', 'Built for document-intensive teams worldwide', 'Dành cho các nhóm xử lý nhiều tài liệu')}</p>
+    <div>{[
+      tr('制造', 'MANUFACTURING', 'SẢN XUẤT'), tr('自动化', 'AUTOMATION', 'TỰ ĐỘNG HÓA'),
+      tr('工程', 'ENGINEERING', 'KỸ THUẬT'), tr('金融', 'FINANCE', 'TÀI CHÍNH'),
+      tr('法务', 'LEGAL', 'PHÁP LÝ'), tr('运营', 'OPERATIONS', 'VẬN HÀNH')
+    ].map(label => <span key={label}>{label}</span>)}</div>
+  </section>
   <section id="platform" className="section platform-v304 homepage-section"><div className="section-head"><h2>{t.platformTitle}</h2><p>{t.platformDesc}</p></div><div className="tool-grid">{[[ScanText, t.serviceOcr, t.toolOcrDesc], [Languages, t.serviceTranslation, t.toolTranslationDesc], [Workflow, t.serviceConversion, t.toolConversionDesc], [Sparkles, t.serviceCleanup, t.toolCleanupDesc], [ShieldCheck, t.toolQuality, t.toolQualityDesc], [Code2, t.toolApi, t.toolApiDesc]].map(([Icon, title, desc]) => <article key={title}><Icon /><h3>{title}</h3><p>{desc}</p></article>)}</div></section>
-  <section id="workflow" className="workflow-section workflow-v304 homepage-section"><div className="section-head light"><h2>{t.workflowTitle}</h2><p>{t.workflowDesc}</p></div><div className="steps">{[[CloudUpload, '01', t.stepUpload, zh ? '上传 PDF、Word、Excel、PPT、图片或批量压缩包' : 'Upload PDF, Word, Excel, PPT, images or ZIP batches'], [ScanText, '02', t.stepUnderstand, zh ? '自动识别内容结构、表格、语言与版式' : 'Detect structure, tables, language and layout'], [Sparkles, '03', t.stepProcess, zh ? '按订单执行 OCR、翻译、转换和智能整理' : 'Run OCR, translation, conversion and smart cleanup'], [ShieldCheck, '04', t.stepValidate, zh ? '检查术语一致性、排版完整性与交付质量' : 'Validate terminology, layout integrity and delivery quality'], [Download, '05', t.stepDeliver, zh ? '生成可下载、可追踪的企业交付文件' : 'Generate traceable enterprise-ready deliverables']].map(([Icon, n, x, d]) => <article key={n}><div className="step-icon"><Icon /></div><b>{n}</b><h3>{x}</h3><p>{d}</p></article>)}</div></section>
+  <DeliveryShowcase locale={locale} />
+  <section id="workflow" className="workflow-section workflow-v304 homepage-section">
+    <div className="section-head light"><h2>{t.workflowTitle}</h2><p>{t.workflowDesc}</p></div>
+    <div className="steps">{workflow.map(([Icon, title, detail], index) => (
+      <article key={title}><div className="step-icon"><Icon /></div><b>{String(index + 1).padStart(2, '0')}</b><h3>{title}</h3><p>{detail}</p></article>
+    ))}</div>
+  </section>
   <section id="pricing" className="pricing-v305">
-   <div className="pricing-v305-head"><div><h2>{zh ? '清楚了解每个套餐包含的功能与限制' : 'Compare every plan, capability and limit'}</h2><p>{zh ? '选择最适合当前阶段的方案，并可随业务增长灵活升级。' : 'Choose the right plan now and upgrade as your workflow grows.'}</p></div><div className="billing-switch-v305"><button className={billing === 'monthly' ? 'active' : ''} onClick={() => setBilling('monthly')}><span>{billing === 'monthly' && <CircleCheck />}<b>{zh ? '月付' : 'Monthly'}</b></span><small>{zh ? '按月灵活付费' : 'Flexible monthly billing'}</small></button><button className={billing === 'yearly' ? 'active' : ''} onClick={() => setBilling('yearly')}><span>{billing === 'yearly' && <CircleCheck />}<b>{zh ? '年付' : 'Yearly'}</b><em>{zh ? '节省 17%' : 'Save 17%'}</em></span><small>{zh ? '年度付款更优惠' : 'Best annual value'}</small></button></div></div>
+   <div className="pricing-v305-head">
+     <div>
+       <h2>{tr('清楚了解每个套餐包含的功能与限制', 'Compare every plan, capability and limit', 'So sánh tính năng và giới hạn của từng gói')}</h2>
+       <p>{tr('选择最适合当前阶段的方案，并可随业务增长灵活升级。', 'Choose the right plan and upgrade as your workflow grows.', 'Chọn gói phù hợp với nhu cầu hiện tại và nâng cấp khi cần.')}</p>
+     </div>
+     <div className="billing-switch-v305">
+       <button type="button" aria-pressed={billing === 'monthly'} className={billing === 'monthly' ? 'active' : ''} onClick={() => setBilling('monthly')}>
+         <span>{billing === 'monthly' && <CircleCheck />}<b>{tr('月付', 'Monthly', 'Theo tháng')}</b></span>
+         <small>{tr('按月灵活付费', 'Flexible monthly billing', 'Thanh toán linh hoạt theo tháng')}</small>
+       </button>
+       <button type="button" aria-pressed={billing === 'yearly'} className={billing === 'yearly' ? 'active' : ''} onClick={() => setBilling('yearly')}>
+         <span>{billing === 'yearly' && <CircleCheck />}<b>{tr('年付', 'Yearly', 'Theo năm')}</b><em>{tr('节省 17%', 'Save 17%', 'Tiết kiệm 17%')}</em></span>
+         <small>{tr('年度付款更优惠', 'Lower annual rate', 'Ưu đãi khi trả theo năm')}</small>
+       </button>
+     </div>
+   </div>
    <div className="plan-strip-v305">{plans.map(plan => {
           const Icon = plan.icon;
           const displayPrice = billing === 'yearly' ? plan.yearly : plan.monthly;
           const current = plan.id === 'professional';
-          return <article className={`plan-tile-v305 ${plan.popular ? 'popular' : ''} ${current ? 'current-plan-v305' : ''}`} tabIndex={current ? -1 : 0} aria-current={current ? 'true' : undefined} key={plan.id}>{plan.popular && <span className="most-popular-v305">{zh ? '最受欢迎' : 'MOST POPULAR'}</span>}<div className="plan-name-v305"><Icon /><h3>{plan.name}</h3></div><p>{plan.tag}</p>{plan.business && <small className="business-tag-v305">{zh ? '企业推荐' : 'BUSINESS PICK'}</small>}<div className="plan-price-v305"><b>{displayPrice}</b>{!['free', 'enterprise'].includes(plan.id) && <span>/{billing === 'yearly' ? zh ? '年' : 'yr' : zh ? '月' : 'mo'}</span>}</div><small className="equivalent-v305">{plan.equivalent}</small><button className={current ? 'primary current-plan-button-v305' : ''} onClick={() => setPage(plan.id === 'free' ? 'register' : 'billing')}>{current ? zh ? '选择 Professional' : 'Choose Professional' : plan.cta}</button></article>;
+           return (
+             <article className={`plan-tile-v305 ${plan.popular ? 'popular' : ''} ${current ? 'current-plan-v305' : ''}`} key={plan.id}>
+               {plan.popular && <span className="most-popular-v305">{tr('推荐方案', 'RECOMMENDED', 'GÓI ĐỀ XUẤT')}</span>}
+               <div className="plan-name-v305"><Icon /><h3>{plan.name}</h3></div><p>{plan.tag}</p>
+               {plan.business && <small className="business-tag-v305">{tr('企业推荐', 'BUSINESS PICK', 'CHO DOANH NGHIỆP')}</small>}
+               <div className="plan-price-v305"><b>{displayPrice}</b>{!['free', 'enterprise'].includes(plan.id) && <span>/{billing === 'yearly' ? tr('年', 'yr', 'năm') : tr('月', 'mo', 'tháng')}</span>}</div>
+               <small className="equivalent-v305">{plan.equivalent}</small>
+               <button type="button" className={current ? 'primary current-plan-button-v305' : ''} onClick={() => setPage(plan.id === 'free' ? 'register' : 'billing')}>{plan.cta}</button>
+             </article>
+           );
         })}</div>
-   <div className="comparison-table-v305"><div className="compare-grid-v305 compare-head-v305"><div><b>{zh ? '功能能力' : 'CAPABILITY'}</b><small>{zh ? '比较不同套餐包含的能力' : 'Compare what every plan includes'}</small></div>{plans.map(plan => <div className={`${plan.popular ? 'recommended-col-v305' : ''} compare-plan-title-v305`} key={plan.id}><b>{plan.name}</b>{plan.business && <span className="compare-plan-badge-v305">{zh ? '企业推荐' : 'Recommended'}</span>}{plan.id === 'enterprise' && <span className="compare-plan-badge-v305 sales">{zh ? '联系销售' : 'Contact sales'}</span>}</div>)}</div>{compare.map((row, i) => {
+    <div className="comparison-table-v305"><div className="compare-grid-v305 compare-head-v305"><div><b>{tr('功能能力', 'CAPABILITY', 'TÍNH NĂNG')}</b><small>{tr('比较不同套餐包含的能力', 'Compare what every plan includes', 'Xem từng gói có những tính năng nào')}</small></div>{plans.map(plan => <div className={`${plan.popular ? 'recommended-col-v305' : ''} compare-plan-title-v305`} key={plan.id}><b>{plan.name}</b>{plan.business && <span className="compare-plan-badge-v305">{tr('企业推荐', 'Recommended', 'Đề xuất')}</span>}{plan.id === 'enterprise' && <span className="compare-plan-badge-v305 sales">{salesLabel}</span>}</div>)}</div>{compare.map((row, i) => {
           const Icon = row.icon;
           return <div className="compare-grid-v305" key={row.name}><div className="capability-name-v305"><Icon /><span><b>{row.name}</b><small>{row.desc}</small></span></div>{row.values.map((v, j) => {
               const text = String(v);
-              const included = text === '已包含' || text === 'Included';
-              const locked = /Starter\+|Professional\+|Business\+|Enterprise/.test(text);
-              const custom = /定制|Custom|Contract/.test(text);
+               const included = text === includedLabel;
+               const locked = /Starter\+|Professional\+|Business\+|Enterprise/.test(text);
+               const custom = text === customLabel || text === contractLabel;
               return <div className={j === 2 ? 'recommended-col-v305' : ''} key={`${i}-${j}`}><span className={`value-pill-v305 ${included ? 'included' : locked ? 'locked' : custom ? 'custom' : ''}`}>{included && <CircleCheck />}{locked && <ShieldCheck />}{v}</span></div>;
             })}</div>;
         })}</div>
-   <div className="comparison-legend-v305"><span><CircleCheck />{zh ? '已包含：当前套餐已包含该功能' : 'Included in this plan'}</span><span><ShieldCheck />{zh ? '需升级套餐：升级后可获得' : 'Available after upgrade'}</span><span><Star />{zh ? '企业专属：仅企业级套餐可用' : 'Enterprise-only capability'}</span><span>{zh ? '如何选择？' : 'Need help choosing?'} <b>{zh ? '查看选型指南 →' : 'View plan guide →'}</b></span></div>
-  </section>
-  <section className="faq-v29 homepage-section"><div className="section-head"><h2>{zh ? '购买前常见问题' : 'Questions before you choose'}</h2></div><div className="faq-list">{faqs.map(([q, a], i) => {
-          const open = faqOpen === i;
-          return <article className={open ? 'open' : ''} key={q}><button aria-expanded={open} onClick={() => setFaqOpen(open ? -1 : i)}><b>{q}</b><span><ChevronDown /></span></button><div className="faq-answer"><p>{a}</p></div></article>;
+    <div className="comparison-legend-v305">
+      <span><CircleCheck />{tr('已包含在这个套餐', 'Included in this plan', 'Đã bao gồm trong gói')}</span>
+      <span><ShieldCheck />{tr('升级后可获得', 'Available after upgrade', 'Có khi nâng cấp gói')}</span>
+      <span><Star />{tr('仅企业级套餐可用', 'Enterprise-only capability', 'Chỉ có ở gói Enterprise')}</span>
+      <span><a href="#homepage-faq">{tr('查看常见问题', 'Read the FAQ', 'Xem câu hỏi thường gặp')}</a></span>
+    </div>
+   </section>
+   <section id="homepage-faq" className="faq-v29 homepage-section"><div className="section-head"><h2>{tr('常见问题', 'Frequently asked questions', 'Câu hỏi thường gặp')}</h2></div><div className="faq-list">{faqs.map(([q, a], i) => {
+           const open = faqOpen === i;
+           return <article className={open ? 'open' : ''} key={q}><button type="button" aria-expanded={open} aria-controls={`homepage-faq-answer-${i}`} onClick={() => setFaqOpen(open ? -1 : i)}><b>{q}</b><span><ChevronDown /></span></button><div id={`homepage-faq-answer-${i}`} className="faq-answer" hidden={!open}><p>{a}</p></div></article>;
         })}</div></section>
-  <section className="security-strip">{[[ShieldCheck, zh ? '安全传输' : 'Secure transfer'], [CircleCheck, zh ? '即时开通' : 'Instant activation'], [Languages, zh ? '全球语言' : 'Global languages'], [Sparkles, zh ? '企业级支持' : 'Enterprise support']].map(([Icon, x]) => <div key={x}><Icon /><b>{x}</b></div>)}</section>
+   <section className="security-strip">{[[ShieldCheck, tr('订单隔离', 'Isolated orders', 'Tách riêng từng đơn')], [CircleCheck, tr('可追踪交付', 'Trackable delivery', 'Theo dõi bàn giao')], [Languages, tr('多语言支持', 'Multilingual support', 'Hỗ trợ đa ngôn ngữ')], [Sparkles, tr('企业级支持', 'Enterprise support', 'Hỗ trợ doanh nghiệp')]].map(([Icon, x]) => <div key={x}><Icon /><b>{x}</b></div>)}</section>
   <section className="cta v29-cta homepage-cta"><div><h2>{t.ctaTitle}</h2><p>{t.ctaDesc}</p></div><button onClick={() => setPage('order')}>{t.freeStart}<ArrowRight /></button></section>
  </>;
 }
@@ -2501,8 +2613,11 @@ function SettingsPage({
 }
 function OrderCenter({
   t,
+  locale,
   files,
   addFiles,
+  uploadIssues,
+  setUploadIssues,
   setFiles,
   totalSize,
   services,
@@ -2542,7 +2657,9 @@ function OrderCenter({
     setServices([...new Set(next)]);
     if (!active && serviceFormatCapabilities[id]) setOutputFormats(current => [...new Set([...current, ...serviceFormatCapabilities[id]])]);
   };
-  const isZh = document.documentElement.lang.startsWith('zh');
+  const isZh = String(locale).startsWith('zh');
+  const isVi = locale === 'vi';
+  const uploadText = (zh, en, vi) => isZh ? zh : isVi ? vi : en;
   const [advanced, setAdvanced] = useState(false);
   const [advancedSections, setAdvancedSections] = useState({
     format: true,
@@ -2615,10 +2732,11 @@ function OrderCenter({
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch {}
   };
-  const replaceFile = (index, list) => {
-    const next = Array.from(list || []);
-    if (!next.length) return;
-    setFiles(files.map((f, i) => i === index ? next[0] : f));
+  const selectFiles = (event, replacing = null) => {
+    const input = event.currentTarget;
+    const selected = Array.from(input.files || []);
+    input.value = '';
+    addFiles(selected, replacing);
   };
   const toggleAdvancedSection = id => setAdvancedSections(v => ({
     ...v,
@@ -2646,10 +2764,10 @@ function OrderCenter({
   const compatibleFormats = (recommendation?.compatible_outputs || fallbackFormats).filter(id => Object.prototype.hasOwnProperty.call(formatKeys, id));
   useEffect(() => {
     setPlanConfirmed(false);
-  }, [files.length, services.join('|'), translationTargets.join('|'), outputFormats.join('|'), recommendation?.profile]);
+  }, [files, services.join('|'), translationTargets.join('|'), outputFormats.join('|'), recommendation]);
   useEffect(() => {
     setRecommendationApplied(false);
-  }, [files.length, recommendation?.profile]);
+  }, [files, recommendation]);
   useEffect(() => {
     if (!recommendation || !(recommendation.recommended_services || []).includes('conversion') || !compatibleFormats.length) return;
     setOutputFormats(current => {
@@ -2682,7 +2800,7 @@ function OrderCenter({
         preserve_links: true
       }));
     } else {
-      const fallbackServices = smartPlan.ocrAuto ? ['ocr', 'conversion', 'data_cleanup'] : ['conversion', 'data_cleanup'];
+      const fallbackServices = smartPlan.ocrAuto ? ['ocr'] : ['conversion'];
       setServices(fallbackServices);
       setTranslationTargets([]);
       setOutputFormats(['original']);
@@ -2713,21 +2831,50 @@ function OrderCenter({
     setRecommendationApplied(false);
     window.setTimeout(() => document.querySelector('.ai-analysis-panel-v44')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
   };
-  return <main className={`page-wrap order-center-v3014 ${uploaded ? 'workspace-ready' : 'workspace-empty'}`}><div className="page-title"><span>{t.processingCenterLabel}</span><h1>{t.center}</h1><p>{t.centerDesc}</p></div><ProcessingJourney isZh={isZh} uploaded={uploaded} analyzing={aiAnalyzing} analysisReady={analysisReady} recommendationApplied={recommendationApplied} confirmed={planConfirmed} /><form className="order-layout" onSubmit={submitOrder}><section className="upload-panel">{uploaded && <div className="workspace-upload-summary"><div><CircleCheck /><span><b>{isZh ? `已识别 ${workspaceCount} 个文件` : `${workspaceCount} files detected`}</b><small>{(workspaceTotalSize / 1024 / 1024).toFixed(2)} MB · {archiveInspecting ? isZh ? '正在解压识别…' : 'Inspecting archive…' : hasArchiveErrors ? isZh ? '部分压缩包解压失败，请检查提示' : 'Some archives could not be extracted' : isZh ? '已自动解压并进入 AI 工作台' : 'Automatically extracted · AI workspace ready'}</small></span></div><label className="continue-upload"><input type="file" multiple accept=".pdf,.xlsx,.xls,.docx,.doc,.csv,.txt,.md,.markdown,.html,.json,.xml,.pptx,.ppt,.png,.jpg,.jpeg,.bmp,.tif,.tiff,.webp,.zip,.rar,.7z,.tar,.gz,.tgz,.tar.gz" onChange={e => addFiles(e.target.files)} /><CloudUpload />{isZh ? '继续上传' : 'Add files'}</label></div>}<label className={`dropzone ${dragging ? 'dragging' : ''} ${uploaded ? 'compact' : ''}`} onDragEnter={() => setDragging(true)} onDragLeave={() => setDragging(false)} onDragOver={e => e.preventDefault()} onDrop={e => {
-          e.preventDefault();
-          setDragging(false);
-          addFiles(e.dataTransfer.files);
-        }}><input type="file" multiple accept=".pdf,.xlsx,.xls,.docx,.doc,.csv,.txt,.md,.markdown,.html,.json,.xml,.pptx,.ppt,.png,.jpg,.jpeg,.bmp,.tif,.tiff,.webp,.zip,.rar,.7z,.tar,.gz,.tgz,.tar.gz" onChange={e => addFiles(e.target.files)} /><CloudUpload /><h3>{dragging ? isZh ? '松开即可添加文件' : 'Drop to add files' : uploaded ? isZh ? '拖拽更多文件到这里' : 'Drop more files here' : t.drop}</h3><p>{uploaded ? isZh ? '支持继续批量添加，现有文件不会被覆盖。' : 'Add more files without replacing the current queue.' : t.support}</p>{!uploaded && <span className="dropzone-action">{isZh ? '选择文件' : 'Choose files'} <ArrowRight /></span>}</label>{uploaded ? <div className="queue workspace-file-list"><div className="queue-head"><div><b>{isZh ? '文件工作区' : 'File workspace'} · {workspaceCount}</b><small>{(workspaceTotalSize / 1024 / 1024).toFixed(2)} MB</small></div><button type="button" onClick={() => {
-              setFiles([]);
-              setArchiveManifests({});
+  const handleConfirmedSubmit = event => {
+    if (!analysisReady || !recommendationApplied || !planConfirmed || aiAnalyzing || archiveInspecting || submitting) {
+      event.preventDefault();
+      return;
+    }
+    return submitOrder(event);
+  };
+  const chooseLabel = uploadText('选择文件', 'Choose files', 'Chọn tệp');
+  const archiveStatus = archiveInspecting
+    ? uploadText('正在识别压缩包…', 'Inspecting archives…', 'Đang kiểm tra tệp nén…')
+    : hasArchiveErrors
+      ? uploadText('有压缩包需要处理，见文件列表', 'An archive needs attention; see the file list', 'Có tệp nén cần kiểm tra; xem danh sách tệp')
+      : uploadText('已加入文件区', 'Added to the workspace', 'Đã thêm vào không gian làm việc');
+  const uploadIssueText = {
+    unsupported: uploadText('不支持此文件格式', 'Unsupported file format', 'Định dạng không được hỗ trợ'),
+    empty: uploadText('文件为空', 'File is empty', 'Tệp rỗng'),
+    duplicate: uploadText('相同文件已在队列中', 'This file is already in the queue', 'Tệp đã có trong danh sách'),
+  };
+  return <main className={`page-wrap order-center-v3014 ${uploaded ? 'workspace-ready' : 'workspace-empty'}`}><div className="page-title"><span>{t.processingCenterLabel}</span><h1>{t.center}</h1><p>{t.centerDesc}</p></div><ProcessingJourney isZh={isZh} uploaded={uploaded} analyzing={aiAnalyzing} analysisReady={analysisReady} recommendationApplied={recommendationApplied} confirmed={planConfirmed} /><form className="order-layout" onSubmit={handleConfirmedSubmit}><section className="upload-panel">
+    {uploaded && <div className="workspace-upload-summary"><div><CircleCheck /><span><b>{uploadText(`已添加 ${workspaceCount} 个文件`, `${workspaceCount} files added`, `Đã thêm ${workspaceCount} tệp`)}</b><small>{(workspaceTotalSize / 1024 / 1024).toFixed(2)} MB · {archiveStatus}</small></span></div><label className="continue-upload"><input type="file" multiple accept={UPLOAD_ACCEPT} onChange={selectFiles} /><CloudUpload />{uploadText('继续添加', 'Add files', 'Thêm tệp')}</label></div>}
+    <label className={`dropzone ${dragging ? 'dragging' : ''} ${uploaded ? 'compact' : ''}`} onDragEnter={() => setDragging(true)} onDragLeave={() => setDragging(false)} onDragOver={e => e.preventDefault()} onDrop={e => {
+           e.preventDefault();
+           setDragging(false);
+           addFiles(e.dataTransfer.files);
+         }}><input type="file" multiple accept={UPLOAD_ACCEPT} onChange={selectFiles} /><CloudUpload /><h3>{dragging ? uploadText('松开即可添加文件', 'Drop to add files', 'Thả để thêm tệp') : uploaded ? uploadText('拖拽更多文件到这里', 'Drop more files here', 'Kéo thêm tệp vào đây') : t.drop}</h3><p>{uploaded ? uploadText('批量添加不会覆盖已有文件。', 'Adding files does not replace the current queue.', 'Thêm nhiều tệp không thay thế tệp đang có.') : t.support}</p>{!uploaded && <span className="dropzone-action">{chooseLabel} <ArrowRight /></span>}</label>
+    {uploadIssues.length > 0 && <div className="workspace-upload-issues">
+      <div role="status">
+        <strong>{uploadText(`${uploadIssues.length} 个文件未加入队列`, `${uploadIssues.length} files were not added`, `${uploadIssues.length} tệp không được thêm`)}</strong>
+        <ul>{uploadIssues.map(({ name, reason }, index) => <li key={index}><b>{name}</b> — {uploadIssueText[reason]}</li>)}</ul>
+      </div>
+      <button type="button" onClick={() => setUploadIssues([])}>{uploadText('关闭提示', 'Dismiss', 'Đóng thông báo')}</button>
+    </div>}
+    {uploaded ? <div className="queue workspace-file-list"><div className="queue-head"><div><b>{isZh ? '文件工作区' : 'File workspace'} · {workspaceCount}</b><small>{(workspaceTotalSize / 1024 / 1024).toFixed(2)} MB</small></div><button type="button" onClick={() => {
+               setFiles([]);
+               setArchiveManifests({});
+               setUploadIssues([]);
             }}>{t.clear}</button></div><div className="workspace-file-scroll">{files.map((f, i) => {
               const manifest = archiveManifests[fileKey(f)];
               if (manifest?.error) return <div className="queue-file workspace-file-row archive-error-row-v45" key={fileKey(f)}><AlertTriangle /><span><b>{f.name}</b><small>{isZh ? `解压失败：${manifest.error}` : `Extraction failed: ${manifest.error}`}</small></span><i>{isZh ? '需要处理' : 'Action required'}</i><div className="file-row-actions"><button type="button" className="delete-file" title={isZh ? '移除后重新上传' : 'Remove and upload again'} onClick={() => removeFile(i)}><Trash2 /></button></div></div>;
               if (manifest?.entries?.length) return <div className="archive-workspace-group" key={fileKey(f)}><div className="queue-file workspace-file-row archive-source-row"><Archive /><span><b>{f.name}</b><small>{isZh ? `已自动解压 · ${manifest.file_count} 个可处理文件` : `Automatically extracted · ${manifest.file_count} supported files`}</small></span><i>{isZh ? '已解压' : 'Extracted'}</i><div className="file-row-actions"><button type="button" className="delete-file" title={isZh ? '移除整个压缩包' : 'Remove archive'} onClick={() => removeFile(i)}><Trash2 /></button></div></div>{manifest.entries.map((entry, index) => <div className="queue-file workspace-file-row archive-entry-row" key={`${fileKey(f)}-${index}`}><FileText /><span><b>{entry.name}</b><small>{(entry.size_bytes / 1024 / 1024).toFixed(2)} MB · {isZh ? `来自 ${f.name}` : `From ${f.name}`}</small></span><i>{isZh ? '待处理' : 'Ready'}</i></div>)}</div>;
-              return <div className="queue-file workspace-file-row" key={`${f.name}-${i}`}><FileText /><span><b>{f.name}</b><small>{(f.size / 1024 / 1024).toFixed(2)} MB · {isZh ? '已上传，等待处理' : 'Uploaded · ready'}</small></span><i>{isZh ? '待处理' : 'Ready'}</i><div className="file-row-actions"><button type="button" title={isZh ? '查看文件' : 'Preview file'} onClick={() => previewFile(f)}><Eye /></button><label title={isZh ? '替换文件' : 'Replace file'}><input type="file" onChange={e => replaceFile(i, e.target.files)} /><RotateCcw /></label><button type="button" className="delete-file" title={isZh ? '删除文件' : 'Delete file'} onClick={() => removeFile(i)}><Trash2 /></button></div></div>;
+              return <div className="queue-file workspace-file-row" key={fileKey(f)}><FileText /><span><b>{f.name}</b><small>{(f.size / 1024 / 1024).toFixed(2)} MB · {uploadText('已添加，未提交处理', 'Added; not submitted', 'Đã thêm, chưa gửi xử lý')}</small></span><i>{uploadText('待处理', 'Ready', 'Chờ xử lý')}</i><div className="file-row-actions"><button type="button" title={uploadText('查看文件', 'Preview file', 'Xem tệp')} onClick={() => previewFile(f)}><Eye /></button><label title={uploadText('替换文件', 'Replace file', 'Thay tệp')}><input type="file" accept={UPLOAD_ACCEPT} onChange={e => selectFiles(e, f)} /><RotateCcw /></label><button type="button" className="delete-file" title={uploadText('移除文件', 'Remove file', 'Bỏ tệp')} onClick={() => removeFile(i)}><Trash2 /></button></div></div>;
             })}</div>{workspaceCount > 8 && <div className="workspace-file-count-note">{isZh ? `列表内滚动查看全部 ${workspaceCount} 个文件` : `Scroll inside the list to view all ${workspaceCount} files`}</div>}</div> : <div className="empty-file-state"><div className="empty-file-icon"><FileText /></div><b>{isZh ? '暂无上传文件' : 'No files uploaded'}</b><p>{isZh ? '请选择或拖拽文件。上传成功后，这里会切换为可查看、替换和删除的文件工作区。' : 'Choose or drop files. After upload, this area becomes a file workspace with preview, replace and delete actions.'}</p></div>}{uploaded && <div className="workspace-insight-v312"><div><b>{workspaceCount}</b><small>{isZh ? '文件数量' : 'Files'}</small></div><div><b>{fileTypes.slice(0, 3).join(' / ') || '-'}</b><small>{isZh ? '文件类型' : 'Types'}</small></div><div><b>{(workspaceTotalSize / 1024 / 1024).toFixed(2)} MB</b><small>{isZh ? '解压后大小' : 'Extracted size'}</small></div><div><b>≈ {estimatedSeconds}s</b><small>{isZh ? '预计处理' : 'Estimate'}</small></div></div>}</section><aside className="order-card"><div className="order-card-title"><div><h2>{t.settings}</h2><p>{isZh ? '选择常用能力，高级参数可按需展开。' : 'Choose common capabilities; expand advanced options only when needed.'}</p></div><button type="button" className="preferences-link" onClick={() => setPage('settings')}>{isZh ? '偏好中心' : 'Preferences'}<ArrowRight /></button></div>{currentUser && <div className="signed-account"><span>{(currentUser.name || currentUser.email || 'U').slice(0, 1).toUpperCase()}</span><div><b>{currentUser.name || currentUser.email}</b><small>{currentUser.email} · {isZh ? '当前登录账户' : 'Signed-in account'}</small></div></div>}
 <AIAnalysisPanel isZh={isZh} analysis={realAnalysis} recommendation={recommendation} analyzing={aiAnalyzing} error={aiInsightError} fileCount={workspaceCount} applied={recommendationApplied} onApply={applyRealRecommendation} />
-{analysisReady && recommendationApplied && <ProcessingPlanPanel isZh={isZh} t={t} files={files} services={services} setServices={setServices} translationTargets={translationTargets} setTranslationTargets={setTranslationTargets} outputFormats={outputFormats} setOutputFormats={setOutputFormats} compatibleFormats={compatibleFormats} outputOptions={outputOptions} setOutputOptions={setOutputOptions} form={form} setForm={setForm} recommendation={recommendation} analysis={realAnalysis} uploadedFileCount={files.length} actualFileCount={workspaceCount} analysisReady={analysisReady} aiAnalyzing={aiAnalyzing} hasArchiveErrors={hasArchiveErrors} planConfirmed={planConfirmed} setPlanConfirmed={setPlanConfirmed} estimatedSeconds={estimatedSeconds} estimatedCredits={estimatedCredits} estimatedQuality={estimatedQuality} submitting={submitting} error={error} onBack={returnToAnalysis} />}
+{analysisReady && recommendationApplied && <ProcessingPlanPanel isZh={isZh} isVi={isVi} t={t} files={files} services={services} setServices={setServices} translationTargets={translationTargets} setTranslationTargets={setTranslationTargets} outputFormats={outputFormats} setOutputFormats={setOutputFormats} compatibleFormats={compatibleFormats} outputOptions={outputOptions} setOutputOptions={setOutputOptions} form={form} setForm={setForm} recommendation={recommendation} analysis={realAnalysis} uploadedFileCount={files.length} actualFileCount={workspaceCount} analysisReady={analysisReady} aiAnalyzing={aiAnalyzing || archiveInspecting} hasArchiveErrors={hasArchiveErrors} planConfirmed={planConfirmed} setPlanConfirmed={setPlanConfirmed} estimatedSeconds={estimatedSeconds} estimatedCredits={estimatedCredits} estimatedQuality={estimatedQuality} submitting={submitting} error={error} onBack={returnToAnalysis} />}
 </aside></form></main>;
 }
 function OrderStatus({
@@ -2756,13 +2903,9 @@ function OrderStatus({
     if (payload?.detail) return String(payload.detail);
     return fallback;
   };
-  const saveDownloadBlob = async (blob, filename, usePicker = false) => {
-    if (usePicker && window.showSaveFilePicker) {
-      const handle = await window.showSaveFilePicker({
-        suggestedName: filename,
-        types: [{ description: 'ZIP archive', accept: { 'application/zip': ['.zip'] } }]
-      });
-      const writable = await handle.createWritable();
+  const saveDownloadBlob = async (blob, filename, destination = null) => {
+    if (destination) {
+      const writable = await destination.createWritable();
       await writable.write(blob);
       await writable.close();
       return isZh ? '你刚刚选择的保存位置' : 'The location you selected';
@@ -2781,14 +2924,18 @@ function OrderStatus({
     if (downloading) return;
     setDownloading(true);
     setDeliveryMessage('');
-    setDeliveryPackage(current => ({
-      ...(current || {}),
-      status: 'pending',
-      progress: 0,
-      file_count: tracking.output_files?.length || 0,
-      message: isZh ? `正在生成交付包，准备整理 ${tracking.output_files?.length || 0} 个文件` : `Preparing ${tracking.output_files?.length || 0} files`
-    }));
     try {
+      const defaultName = `${tracking.order_number}_delivery.zip`;
+      // Start the picker before the first request, while the click still
+      // grants user activation. Slow ZIP generation must not break Save As.
+      const destination = await chooseDeliveryDestination(window, defaultName);
+      setDeliveryPackage(current => ({
+        ...(current || {}),
+        status: 'pending',
+        progress: 0,
+        file_count: tracking.output_files?.length || 0,
+        message: isZh ? `正在生成交付包，准备整理 ${tracking.output_files?.length || 0} 个文件` : `Preparing ${tracking.output_files?.length || 0} files`
+      }));
       const params = deliveryParams();
       const start = await fetch(`${API_BASE}/api/track/delivery/generate?${params.toString()}`, { method: 'POST' });
       if (!start.ok) throw new Error(await responseError(start, isZh ? '无法开始生成交付包' : 'Could not start delivery package'));
@@ -2810,11 +2957,11 @@ function OrderStatus({
       const blob = await response.blob();
       const disposition = response.headers.get('content-disposition') || '';
       const match = disposition.match(/filename\*?=(?:UTF-8''|\")?([^\";]+)/i);
-      const filename = decodeURIComponent((match?.[1] || `${tracking.order_number}_delivery.zip`).replace(/\"/g, ''));
-      const folder = await saveDownloadBlob(blob, filename, true);
+      const filename = decodeURIComponent((match?.[1] || defaultName).replace(/\"/g, ''));
+      const folder = await saveDownloadBlob(blob, filename, destination);
       setDownloadInfo({ filename, folder });
     } catch (error) {
-      if (error?.name === 'AbortError') setDeliveryMessage(isZh ? '已取消选择保存位置，交付包仍可重新下载。' : 'Save location selection was cancelled; the package remains available.');else setDeliveryMessage(error.message || (isZh ? '下载失败' : 'Download failed'));
+      if (error?.name === 'AbortError') setDeliveryMessage(isZh ? '已取消保存，任务结果仍可重新下载。' : 'Saving was cancelled; you can still download the task results.');else setDeliveryMessage(error.message || (isZh ? '下载失败' : 'Download failed'));
     } finally {
       setDownloading(false);
     }

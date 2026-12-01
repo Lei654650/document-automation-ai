@@ -66,6 +66,7 @@ const SERVICES = [
   ['document_organization', Sparkles, '文档整理', 'Document organization'],
   ['enterprise_analysis', Database, '企业级文档分析', 'Enterprise document analysis'],
 ];
+const OCR_SERVICES = new Set(['ocr', 'image_recognition', 'pdf_rebuild', 'scan_enhancement']);
 
 const BILINGUAL_LAYOUTS = [
   ['auto', 'AI 自动推荐', 'AI recommended', '根据文件结构与行业自动选择', 'Choose from document structure and industry'],
@@ -112,6 +113,7 @@ function SwitchRow({ checked, label, onChange }) {
 
 export default function ProcessingPlanPanel({
   isZh,
+  isVi,
   t,
   files,
   services,
@@ -143,6 +145,7 @@ export default function ProcessingPlanPanel({
 }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedSection, setAdvancedSection] = useState('document');
+  const text = (zh, en, vi) => isZh ? zh : isVi ? vi : en;
 
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
@@ -171,7 +174,7 @@ export default function ProcessingPlanPanel({
     markChanged();
   };
   const toggleCapability = id => {
-    if (id === 'conversion' && outputOptions.pdf_split?.enabled) return;
+    if (id === 'conversion' && conversionRequired) return;
     setServices(current => current.includes(id) ? current.filter(item => item !== id) : [...new Set([...current, id])]);
     markChanged();
   };
@@ -197,6 +200,19 @@ export default function ProcessingPlanPanel({
   };
   const analysisFiles = Array.isArray(analysis?.files) ? analysis.files : [];
   const pdfAnalysisFiles = analysisFiles.filter(item => item?.format === 'PDF' || /\.pdf$/i.test(item?.name || ''));
+  const xlsxAnalysisFiles = analysisFiles.filter(item => /\.xlsx$/i.test(item?.name || ''));
+  const hasXlsx = xlsxAnalysisFiles.length > 0 || files.some(file => /\.xlsx$/i.test(file?.name || ''));
+  const complexXlsx = xlsxAnalysisFiles.some(({ details }) => details && (
+    details.formula_count_sample || details.merged_range_count || details.chart_count || details.image_count
+  ));
+  const columnsBlocked = hasXlsx && (outputOptions.preserve_cell_coordinates !== false || complexXlsx);
+  const ocrSelected = services.some(id => OCR_SERVICES.has(id));
+  const ocrUnavailable = ocrSelected && recommendation?.ocr_available === false;
+  const scannedPdf = pdfAnalysisFiles.some(({ details }) => details?.likely_scanned || details?.scanned_page_count > 0);
+  const targetOnlyScanBlocked = ocrSelected && translationEnabled && languageMode !== 'bilingual'
+    && outputOptions.preserve_layout !== false && scannedPdf;
+  const imageOcrOutput = ocrSelected && (analysisFiles.some(item => item?.format === '图片')
+    || files.some(file => /\.(png|jpe?g|bmp|tiff?|webp)$/i.test(file?.name || '')));
   const hasPdfInput = pdfAnalysisFiles.length > 0 || files.some(file => /\.pdf$/i.test(file?.name || ''));
   const pdfFileCount = pdfAnalysisFiles.length || files.filter(file => /\.pdf$/i.test(file?.name || '')).length;
   const pdfPageCount = pdfAnalysisFiles.reduce((total, item) => total + Number(item?.details?.pages || 0), 0);
@@ -242,6 +258,9 @@ export default function ProcessingPlanPanel({
     .map(([zh, en, formats]) => ({ zh, en, formats: formats.filter(format => compatible.includes(format) && format !== 'original') }))
     .filter(group => group.formats.length > 0);
   const currentLayout = outputOptions.bilingual_layout || 'auto';
+  const invalidColumnLayout = translationEnabled && languageMode === 'bilingual'
+    && currentLayout.startsWith('columns') && columnsBlocked;
+  const conversionRequired = pdfSplit.enabled || outputStrategy !== 'preserve';
   const selectedLayoutId = BILINGUAL_LAYOUTS.some(item => item[0] === currentLayout)
     ? currentLayout
     : currentLayout === 'vertical'
@@ -417,6 +436,9 @@ export default function ProcessingPlanPanel({
     && !missingOutput
     && !missingAdditional
     && !invalidSplitRange
+    && !invalidColumnLayout
+    && !ocrUnavailable
+    && !targetOnlyScanBlocked
     && !providerUnavailable;
 
   const selectedCapabilityLabels = useMemo(() => {
@@ -495,6 +517,11 @@ export default function ProcessingPlanPanel({
           <p className="translation-suggestion-v45"><Sparkles />{isZh ? `AI 建议考虑：${suggestedTargets.map(code => LANGUAGE_LABELS[code] || code).join(' / ')}，仍需由您点击确认。` : `AI suggests: ${suggestedTargets.map(code => LANGUAGE_LABELS[code] || code).join(' / ')}. You still need to select it.`}</p>
         )}
         {providerUnavailable && <p className="plan-inline-warning-v45"><AlertTriangle />{isZh ? '平台 AI 翻译服务暂时不可用。任务不会创建，也不会扣除 Credits，请联系管理员。' : 'Platform AI translation is unavailable. The task will not be created or charged; contact an administrator.'}</p>}
+        {targetOnlyScanBlocked && <p className="plan-inline-warning-v45"><AlertTriangle />{text(
+          '扫描 PDF 的原文在图片内，无法在保留原版式时安全替换。请选择双语输出，或关闭“保持原始版式”以重建仅译文版本。',
+          'Text in a scanned PDF is part of the image. Choose bilingual output, or turn off Preserve original layout to rebuild a target-only PDF.',
+          'Văn bản trong PDF quét nằm trong ảnh. Hãy chọn bản song ngữ hoặc tắt giữ bố cục gốc để tạo PDF chỉ có bản dịch.',
+        )}</p>}
       </section>
 
       <div className="processing-plan-grid-v44">
@@ -504,12 +531,18 @@ export default function ProcessingPlanPanel({
             {SERVICES.map(([id, Icon, zh, en]) => {
               const active = services.includes(id);
               return (
-                <button type="button" className={active ? 'active' : ''} key={id} onClick={() => toggleCapability(id)}>
+                <button type="button" className={active ? 'active' : ''} key={id} disabled={id === 'conversion' && conversionRequired} onClick={() => toggleCapability(id)}>
                   <Icon /><span>{isZh ? zh : en}</span>{active && <Check />}
                 </button>
               );
             })}
           </div>
+          {ocrUnavailable && <p className="plan-inline-warning-v45"><AlertTriangle />{text(
+            'OCR 当前不可用。请关闭依赖 OCR 的能力或联系管理员。此方案不会创建任务或扣点。',
+            'OCR is unavailable. Deselect OCR-dependent capabilities or contact an administrator. No task or charge will be created.',
+            'OCR hiện không khả dụng. Hãy bỏ chọn các chức năng cần OCR hoặc liên hệ quản trị viên. Hệ thống sẽ không tạo tác vụ hay trừ điểm.',
+          )}</p>}
+          {ocrSelected && recommendation?.ocr_installed_languages?.length > 0 && <p className="translation-suggestion-v45"><ScanText />{text('已安装 OCR 语言包', 'Installed OCR language packs', 'Gói ngôn ngữ OCR đã cài')}: {recommendation.ocr_installed_languages.join(' / ')}</p>}
         </section>
 
         {translationEnabled && (
@@ -549,12 +582,17 @@ export default function ProcessingPlanPanel({
                 <small className="plan-subheading-v45">{isZh ? '基础双语布局（单选）' : 'Base bilingual layout (single choice)'}</small>
                 <div className="layout-options-v44">
                   {BILINGUAL_LAYOUTS.map(([id, zh, en, zhDescription, enDescription]) => (
-                    <button type="button" className={selectedLayoutId === id ? 'active' : ''} key={id} onClick={() => chooseBilingualLayout(id)}>
+                    <button type="button" className={selectedLayoutId === id ? 'active' : ''} key={id} disabled={columnsBlocked && id.startsWith('columns')} onClick={() => chooseBilingualLayout(id)}>
                       <i>{selectedLayoutId === id && <Check />}</i>
                       <span><b>{isZh ? zh : en}</b><small>{isZh ? zhDescription : enDescription}</small></span>
                     </button>
                   ))}
                 </div>
+                {columnsBlocked && <p className="plan-inline-warning-v45"><AlertTriangle />{text(
+                  'Excel 左右分列会移动单元格；需要保留坐标、公式或图表时，请选同格上下或同行。',
+                  'Separate Excel columns can move cells. Use Above/below or Inline to preserve coordinates, formulas, or charts.',
+                  'Tách cột Excel có thể làm dịch chuyển ô. Hãy chọn trên/dưới hoặc cùng dòng để giữ vị trí, công thức hoặc biểu đồ.',
+                )}</p>}
               </>
             ) : (
               <div className="layout-target-only-v45"><CircleCheck /><span><b>{isZh ? '仅输出目标语言' : 'Target language only'}</b><small>{isZh ? '单语言或多语言模式不混入原文；多语言会分别生成文件。' : 'Single or multiple mode excludes source text; multiple languages create separate files.'}</small></span></div>
@@ -582,6 +620,11 @@ export default function ProcessingPlanPanel({
               ['preserve_and_additional', isZh ? '保留源格式并生成附加版本' : 'Preserve source plus additional versions', isZh ? '主文件保持原格式，可额外生成 PDF、Word 等兼容版本' : 'Keep source and add compatible PDF, Word or other versions'],
             ].map(([id, label, desc]) => <button type="button" key={id} className={outputStrategy === id ? 'active' : ''} onClick={() => setOutputStrategy(id)}>{outputStrategy === id && <Check />}<span><b>{label}</b><small>{desc}</small></span></button>)}
           </div>
+          {imageOcrOutput && outputStrategy !== 'convert' && <p className="plan-inline-warning-v45"><ScanText />{text(
+            '图片启用 OCR 后，默认交付为含识别文字的可编辑 Word，不是图片格式。',
+            'OCR on images produces an editable Word file with the recognized text by default, not an image file.',
+            'OCR trên ảnh mặc định tạo tệp Word có thể chỉnh sửa với văn bản nhận dạng, không phải tệp ảnh.',
+          )}</p>}
 
           <div className="output-recommendation-v45">
             <Sparkles /><span><b>{isZh ? 'AI 推荐，不限制客户选择' : 'AI recommendation, not a restriction'}</b><small>{recommendation?.output_reason || (isZh ? '优先保持源格式；其他格式均为系统真实支持的兼容输出。' : 'Preserve the source first; all other listed formats are engine-backed compatible outputs.')}</small></span>

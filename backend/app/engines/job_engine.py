@@ -20,6 +20,7 @@ from docx import Document
 from docx.text.paragraph import Paragraph
 from docx.oxml.ns import qn
 from docx.shared import Pt, Inches, Cm
+from lxml import etree as LX
 from openpyxl import load_workbook
 from openpyxl.worksheet.pagebreak import Break
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -32,7 +33,10 @@ try:
 except Exception:  # pragma: no cover
     fitz = None
 
-from .ocr_engine import capability as ocr_capability, extract_text_from_image
+from .ocr_engine import (
+    LOW_CONFIDENCE, OcrReading, capability as ocr_capability,
+    extract_text_from_image, is_unreliable, recognize_image,
+)
 from .translation_engine import (
     TranslationClient,
     _canonicalize_technical_placeholders,
@@ -578,39 +582,65 @@ def _translate_pptx(source: Path, destination: Path, client: TranslationClient, 
     presentation = Presentation(source)
     translated = 0
     total = max(1, len(presentation.slides))
-    for slide_index, slide in enumerate(presentation.slides, start=1):
-        for shape in slide.shapes:
-            if getattr(shape, "has_text_frame", False):
-                for paragraph in shape.text_frame.paragraphs:
-                    original = "".join(run.text for run in paragraph.runs) or paragraph.text
-                    if original.strip():
-                        translated_value = client.translate(original)
-                        value = _layout_translation_value(client, original, translated_value, "pptx")
-                        if paragraph.runs:
-                            paragraph.runs[0].text = value
-                            for run in paragraph.runs[1:]:
-                                run.text = ""
-                        else:
-                            paragraph.text = value
-                        translated += 1
-            if getattr(shape, "has_table", False):
+
+    def text_frames(shapes):
+        for shape in shapes:
+            if hasattr(shape, "shapes"):
+                yield from text_frames(shape.shapes)
+            if shape.has_text_frame:
+                yield shape.text_frame, "pptx"
+            if shape.has_table:
                 for row in shape.table.rows:
                     for cell in row.cells:
-                        for paragraph in cell.text_frame.paragraphs:
-                            original = "".join(run.text for run in paragraph.runs) or paragraph.text
-                            if original.strip():
-                                translated_value = client.translate(original)
-                                value = _layout_translation_value(client, original, translated_value, "table")
-                                if paragraph.runs:
-                                    paragraph.runs[0].text = value
-                                    for run in paragraph.runs[1:]:
-                                        run.text = ""
-                                else:
-                                    paragraph.text = value
-                                translated += 1
+                        if not cell.is_spanned:
+                            yield cell.text_frame, "table"
+
+    for slide_index, slide in enumerate(presentation.slides, start=1):
+        for frame, file_type in text_frames(slide.shapes):
+            for paragraph in frame.paragraphs:
+                runs = paragraph.runs
+                original = "".join(run.text for run in runs)
+                if not original.strip():
+                    continue
+                value = client.translate(original)
+                if not value or not value.strip() or value.strip() == original.strip():
+                    continue
+                affixes = _requested_bilingual_affixes(client, value, file_type)
+                if affixes is None:
+                    runs[0].text = value
+                    for run in runs[1:]:
+                        run.text = ""
+                else:
+                    prefix, suffix = affixes
+                    _add_pptx_affix(paragraph, runs[0], prefix, prepend=True)
+                    _add_pptx_affix(paragraph, runs[0], suffix)
+                translated += 1
         _update(callback, 35 + int(slide_index / total * 45), "translation", f"Translated PowerPoint slide {slide_index}/{total}")
     presentation.save(destination)
     return translated
+
+
+def _add_pptx_affix(paragraph, anchor_run, text: str, prepend: bool = False) -> None:
+    if not text:
+        return
+    xml = paragraph._p
+    existing = set(xml)
+    for index, line in enumerate(text.replace("\r\n", "\n").replace("\v", "\n").split("\n")):
+        if index:
+            paragraph.add_line_break()
+        if line:
+            run = paragraph.add_run()
+            run.text = line
+            if anchor_run._r.rPr is not None:
+                style = copy.deepcopy(anchor_run._r.rPr)
+                for element in list(style):
+                    if element.tag.endswith(("}hlinkClick", "}hlinkMouseOver")):
+                        style.remove(element)
+                run._r.insert(0, style)
+    if prepend:
+        for element in list(xml):
+            if element not in existing:
+                anchor_run._r.addprevious(element)
 
 
 TARGET_SUFFIXES = {
@@ -629,11 +659,24 @@ def _target_suffix(client: TranslationClient | None) -> str:
     return TARGET_SUFFIXES.get(raw, re.sub(r"[^a-z0-9-]+", "-", raw).strip("-") or "translated")
 
 
+def _docx_text_nodes(paragraph):
+    """Exclude nested text-box paragraphs and field caches from this paragraph."""
+    field_depth = 0
+    for node in paragraph._p.xpath(".//w:t | .//w:fldChar"):
+        if next(node.iterancestors(qn("w:p")), None) is not paragraph._p:
+            continue
+        if node.tag == qn("w:fldChar"):
+            kind = node.get(qn("w:fldCharType"))
+            if kind == "begin":
+                field_depth += 1
+            elif kind == "end":
+                field_depth = max(0, field_depth - 1)
+        elif not field_depth and next(node.iterancestors(qn("w:fldSimple")), None) is None:
+            yield node
+
+
 def _paragraph_text(paragraph) -> str:
-    """Return all visible text, including text nested in hyperlinks/text boxes."""
-    nodes = paragraph._p.xpath('.//w:t')
-    xml_text = ''.join(node.text or '' for node in nodes)
-    return xml_text or paragraph.text or ''
+    return "".join(node.text or "" for node in _docx_text_nodes(paragraph))
 
 
 def _preferred_font_for_target(target_code: str) -> str | None:
@@ -698,11 +741,13 @@ def _replace_paragraph_text(paragraph, value: str, target_code: str = "") -> Non
     hyperlinks or text boxes. Updating the underlying ``w:t`` nodes preserves the
     surrounding run formatting, hyperlinks, drawings, bookmarks and field codes.
     """
-    text_nodes = list(paragraph._p.xpath('.//w:t'))
+    text_nodes = list(_docx_text_nodes(paragraph))
     if text_nodes:
         anchor = next((node for node in text_nodes if node.text), text_nodes[0])
         for node in text_nodes:
             node.text = value if node is anchor else ''
+        if value != value.strip():
+            anchor.set(_XML_SPACE, "preserve")
         # Apply an East-Asian-capable font to the run containing the anchor node.
         parent = anchor.getparent()
         for run in paragraph.runs:
@@ -770,13 +815,18 @@ def _iter_docx_paragraphs(document):
             section.even_page_header, section.even_page_footer,
         )
         for container in containers:
+            # Reading .part on an undefined, linked container creates an
+            # empty header/footer. Earlier sections already yield real parts.
+            if container.is_linked_to_previous:
+                continue
             part_name = str(getattr(container.part, 'partname', ''))
             yield from emit(container._element, container, part_name)
 
 
 def _translate_docx(source: Path, destination: Path, client: TranslationClient, callback: ProgressCallback | None) -> dict[str, Any]:
     document = Document(source)
-    _configure_document_fonts(document, client.target_language_code)
+    if _requested_bilingual_affixes(client, "", "docx") is None:
+        _configure_document_fonts(document, client.target_language_code)
     paragraphs = list(_iter_docx_paragraphs(document))
     translatable = [p for p in paragraphs if _paragraph_text(p).strip()]
     total = max(1, len(translatable))
@@ -785,16 +835,25 @@ def _translate_docx(source: Path, destination: Path, client: TranslationClient, 
     for index, paragraph in enumerate(translatable, start=1):
         original = _paragraph_text(paragraph)
         translated_value = client.translate(original)
-        value = _layout_translation_value(client, original, translated_value, "docx")
         # A provider must never be allowed to erase a visible source block.
         # Preserve the original and report it as skipped when the response is blank.
-        if not str(value or '').strip():
-            value = original
-        if value != original:
-            _replace_paragraph_text(paragraph, value, client.target_language_code)
-            translated += 1
-        else:
+        if not translated_value or not translated_value.strip() or translated_value.strip() == original.strip():
             skipped += 1
+        else:
+            affixes = _requested_bilingual_affixes(client, translated_value, "docx")
+            if affixes is None:
+                _replace_paragraph_text(paragraph, translated_value, client.target_language_code)
+            else:
+                prefix, suffix = affixes
+                if prefix:
+                    first = paragraph._p[1] if paragraph._p.pPr is not None else paragraph._p[0]
+                    run = paragraph.add_run(prefix)
+                    first.addprevious(run._element)
+                    _apply_target_font(run, client.target_language_code)
+                if suffix:
+                    run = paragraph.add_run(suffix)
+                    _apply_target_font(run, client.target_language_code)
+            translated += 1
         if index % 5 == 0 or index == total:
             _update(callback, 35 + int(index / total * 45), "translation", f"Translated Word content {index}/{total}")
 
@@ -1026,29 +1085,37 @@ def _resolve_bilingual_layout(layout: str | None, file_type: str = "xlsx") -> st
 
 def _layout_translation_value(client: TranslationClient, original: str, translated: str, file_type: str) -> str:
     """Apply every advertised bilingual layout consistently across file types."""
+    if not translated or not translated.strip() or translated.strip() == original.strip():
+        return original
+    affixes = _requested_bilingual_affixes(client, translated, file_type)
+    if affixes is None:
+        return translated
+    prefix, suffix = affixes
+    return f"{prefix}{original}{suffix}"
+
+
+def _requested_bilingual_affixes(client: TranslationClient, translated: str, file_type: str) -> tuple[str, str] | None:
     options = getattr(client, "output_options", {}) or {}
     requested_value = getattr(client, "bilingual_layout", None) or options.get("bilingual_layout")
-    # Existing API clients that never requested a bilingual layout must keep
-    # receiving translation-only output.  The UI sends an explicit layout for
-    # bilingual mode, so all advertised layouts remain fully functional.
     if not requested_value:
-        return str(translated or original)
-    requested = str(requested_value)
-    mode = _resolve_bilingual_layout(requested, file_type)
+        return None
+    mode = _resolve_bilingual_layout(requested_value, file_type)
     if mode == "target-only":
-        return str(translated or original)
+        return None
+    return _bilingual_affixes(translated, mode, options)
+
+
+def _bilingual_affixes(translated: str, mode: str, options: dict[str, Any]) -> tuple[str, str]:
+    """Format a bilingual pair without modifying the source text or its runs."""
     if mode == "vertical":
-        order = str(options.get("vertical_order") or "source-first")
-        return f"{translated}\n{original}" if order == "target-first" else f"{original}\n{translated}"
+        return (f"{translated}\n", "") if options.get("vertical_order") == "target-first" else ("", f"\n{translated}")
     if mode == "columns":
-        return f"{translated}\t{original}" if str(options.get("column_order") or "source-first") == "target-first" else f"{original}\t{translated}"
+        return (f"{translated}\t", "") if options.get("column_order") == "target-first" else ("", f"\t{translated}")
     style = str(options.get("inline_style") or "dash")
     source_first = str(options.get("inline_order") or "source-first") != "target-first"
-    left, right = (original, translated) if source_first else (translated, original)
     separator = {"slash": " / ", "parentheses": "（", "pipe": " | "}.get(style, " - ")
-    if style == "parentheses":
-        return f"{left}{separator}{right}）"
-    return f"{left}{separator}{right}"
+    end = "）" if style == "parentheses" else ""
+    return ("", f"{separator}{translated}{end}") if source_first else (f"{translated}{separator}", end)
 
 
 def _normalize_bilingual_value(source: str, translated: str, layout: str | None = None, options: dict[str, Any] | None = None) -> str:
@@ -1327,6 +1394,7 @@ def _apply_excel_side_by_side_layout(workbook_path: Path, target_mapping: dict[s
     """
     if not target_mapping:
         return 0
+    _check_columns_layout_safe(workbook_path, options)
     import json
     import subprocess
     import sys
@@ -1378,6 +1446,52 @@ def _apply_excel_side_by_side_layout(workbook_path: Path, target_mapping: dict[s
         _unlink_with_retry(request_path, attempts=2)
         _unlink_with_retry(result_path, attempts=2)
 
+_XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
+def _parse_xlsx_xml(data: bytes) -> LX._Element:
+    # Preserve prefixes and their declarations: mc:Ignorable and other OOXML
+    # attributes refer to prefixes by name, not just by expanded XML name.
+    root = LX.fromstring(data, parser=LX.XMLParser(resolve_entities=False, no_network=True, load_dtd=False))
+    if root.getroottree().docinfo.doctype:
+        raise RuntimeError("XLSX XML must not contain a document type declaration.")
+    return root
+
+
+def _check_columns_layout_safe(path: Path, options: dict[str, Any]) -> None:
+    if options.get("preserve_cell_coordinates") is True:
+        raise RuntimeError("Excel columns change cell coordinates. Select Source above target or Inline to preserve them.")
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        # The legacy column writer saves through openpyxl and cannot remap all
+        # references or round-trip vendor extensions. Never send such a file
+        # through that writer and silently drop or invalidate those features.
+        risky_parts = ("xl/charts/", "xl/drawings/", "xl/externalLinks/", "xl/pivot", "xl/tables/", "xl/slicers/")
+        risky_tags = {
+            _XLSX_NS + name for name in (
+                "f", "extLst", "mergeCells", "conditionalFormatting", "dataValidations", "autoFilter",
+                "tableParts", "hyperlinks", "definedName", "drawing", "legacyDrawing", "oleObjects",
+            )
+        }
+        relevant = (
+            name for name in names
+            if name == "xl/workbook.xml" or (name.startswith("xl/worksheets/") and name.endswith(".xml"))
+        )
+        if any(name.startswith(risky_parts) for name in names) or any(
+            any(node.tag in risky_tags for node in _parse_xlsx_xml(archive.read(name)).iter())
+            for name in relevant
+        ):
+            raise RuntimeError(
+                "Excel columns are not safe for this workbook's formulas, drawings, or layout rules. "
+                "Select Source above target or Inline to keep the workbook structure."
+            )
+
+
+def _xlsx_string_nodes(element: LX._Element) -> list[LX._Element]:
+    return element.findall(_XLSX_NS + "t") or element.findall(f"{_XLSX_NS}r/{_XLSX_NS}t")
+
+
 def _apply_excel_multiline_layout(workbook_path: Path) -> None:
     """Enable wrapping and readable row heights for generated multiline cells.
 
@@ -1385,7 +1499,7 @@ def _apply_excel_multiline_layout(workbook_path: Path) -> None:
     workbook. Only cells that contain generated line breaks receive a cloned
     wrapped style; all other workbook structure and styling stays untouched.
     """
-    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    ns = _XLSX_NS
     with zipfile.ZipFile(workbook_path, "r") as src:
         payload = {info.filename: src.read(info.filename) for info in src.infolist()}
         infos = list(src.infolist())
@@ -1393,9 +1507,9 @@ def _apply_excel_multiline_layout(workbook_path: Path) -> None:
     multiline_shared: dict[int, int] = {}
     shared_name = "xl/sharedStrings.xml"
     if shared_name in payload:
-        shared_root = ET.fromstring(payload[shared_name])
+        shared_root = _parse_xlsx_xml(payload[shared_name])
         for idx, item in enumerate(shared_root.findall(ns + "si")):
-            text = "".join(node.text or "" for node in item.iter(ns + "t"))
+            text = "".join(node.text or "" for node in _xlsx_string_nodes(item))
             if "\n" in text:
                 multiline_shared[idx] = max(2, text.count("\n") + 1)
             elif " —— " in text:
@@ -1404,12 +1518,11 @@ def _apply_excel_multiline_layout(workbook_path: Path) -> None:
     styles_name = "xl/styles.xml"
     if styles_name not in payload:
         return
-    styles_root = ET.fromstring(payload[styles_name])
+    styles_root = _parse_xlsx_xml(payload[styles_name])
     cell_xfs = styles_root.find(ns + "cellXfs")
-    if cell_xfs is None:
+    if cell_xfs is None or len(cell_xfs) == 0:
         return
 
-    from copy import deepcopy
     wrapped_style_by_key: dict[tuple[int, int], int] = {}
 
     def wrapped_style(style_id: int, line_count: int) -> int:
@@ -1417,10 +1530,11 @@ def _apply_excel_multiline_layout(workbook_path: Path) -> None:
         if key in wrapped_style_by_key:
             return wrapped_style_by_key[key]
         base = list(cell_xfs)[style_id] if 0 <= style_id < len(cell_xfs) else list(cell_xfs)[0]
-        clone = deepcopy(base)
+        clone = copy.deepcopy(base)
         alignment = clone.find(ns + "alignment")
         if alignment is None:
-            alignment = ET.SubElement(clone, ns + "alignment")
+            alignment = LX.Element(ns + "alignment")
+            clone.insert(0, alignment)
         alignment.set("wrapText", "1")
         alignment.set("vertical", "center")
         clone.set("applyAlignment", "1")
@@ -1429,11 +1543,11 @@ def _apply_excel_multiline_layout(workbook_path: Path) -> None:
         wrapped_style_by_key[key] = new_id
         return new_id
 
-    changed_sheets: dict[str, ET.Element] = {}
+    changed_sheets: dict[str, LX._Element] = {}
     for name, data in list(payload.items()):
         if not (name.startswith("xl/worksheets/") and name.endswith(".xml")):
             continue
-        root = ET.fromstring(data)
+        root = _parse_xlsx_xml(data)
         dirty = False
         for row in root.iter(ns + "row"):
             row_lines = 1
@@ -1443,8 +1557,12 @@ def _apply_excel_multiline_layout(workbook_path: Path) -> None:
                     value_node = cell.find(ns + "v")
                     if value_node is not None and value_node.text and value_node.text.isdigit():
                         lines = multiline_shared.get(int(value_node.text), 1)
-                elif cell.get("t") == "inlineStr":
-                    text = "".join(node.text or "" for node in cell.iter(ns + "t"))
+                elif cell.get("t") in {"inlineStr", "str"} and cell.find(ns + "f") is None:
+                    if cell.get("t") == "inlineStr":
+                        inline = cell.find(ns + "is")
+                        text = "".join(node.text or "" for node in _xlsx_string_nodes(inline)) if inline is not None else ""
+                    else:
+                        text = cell.findtext(ns + "v", default="")
                     lines = max(1, text.count("\n") + 1)
                     if lines == 1 and " —— " in text:
                         lines = 2
@@ -1464,9 +1582,9 @@ def _apply_excel_multiline_layout(workbook_path: Path) -> None:
     if not changed_sheets:
         return
     cell_xfs.set("count", str(len(cell_xfs)))
-    payload[styles_name] = ET.tostring(styles_root, encoding="utf-8", xml_declaration=True)
+    payload[styles_name] = LX.tostring(styles_root, encoding="utf-8", xml_declaration=True)
     for name, root in changed_sheets.items():
-        payload[name] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        payload[name] = LX.tostring(root, encoding="utf-8", xml_declaration=True)
 
     temp = workbook_path.with_suffix(workbook_path.suffix + ".layout.tmp")
     _unlink_with_retry(temp)
@@ -1707,7 +1825,7 @@ def _publish_xlsx_package(
     source: Path,
     destination: Path,
     archive: zipfile.ZipFile,
-    xml_payloads: dict[str, Any],
+    xml_payloads: dict[str, bytes],
 ) -> None:
     """Write and validate an XLSX package before publishing it.
 
@@ -1725,10 +1843,8 @@ def _publish_xlsx_package(
     try:
         with zipfile.ZipFile(staging, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as output:
             for info in archive.infolist():
-                root = xml_payloads.get(info.filename + ":root")
-                if isinstance(root, ET.Element):
-                    data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-                else:
+                data = xml_payloads.get(info.filename)
+                if data is None:
                     data = archive.read(info.filename)
                 # Repair legacy malformed PLC/HMI printf placeholders during the
                 # same package write. This keeps the package single-pass and
@@ -1771,18 +1887,28 @@ def _publish_xlsx_package(
 def _translate_xlsx(source: Path, destination: Path, client: TranslationClient, callback: ProgressCallback | None, options: dict[str, Any] | None = None) -> int:
     """Translate XLSX text in-place inside the OOXML package."""
     perf = _PerfTrace(source.name, callback)
-    options = options or {}
-    requested_layout = options.get("bilingual_layout") or getattr(client, "bilingual_layout", "auto")
+    options = {**(getattr(client, "output_options", {}) or {}), **(options or {})}
+    requested_layout = options.get("bilingual_layout") or getattr(client, "bilingual_layout", None)
     bilingual_layout = _resolve_bilingual_layout(requested_layout, "xlsx")
-    # Auto/vertical spreadsheet output must keep source and target in separate
-    # cells. This prevents glued Chinese-Vietnamese text, duplicated PLC codes
-    # and visual overflow into the next source column. Explicit inline remains
-    # available only when the caller deliberately requests it.
-    if str(requested_layout or "auto").strip().lower().replace("_", "-") in {
-        "auto", "vertical", "columns", "columns-source-first", "columns-target-first", "side-by-side"
-    }:
-        bilingual_layout = "columns"
-    reconstructed = _translate_reconstructed_xlsx(source, destination, client, callback)
+    target_code = getattr(client, "target_language_code", "")
+    bilingual_target = target_code in {"zh-vi", "zh-en"}
+    language_mode = options.get("language_mode")
+    modern_pair = not bilingual_target and (
+        language_mode == "bilingual"
+        or (not language_mode and requested_layout not in (None, "none", "target-only"))
+    )
+    if bilingual_target:
+        # Keep the older PLC workflow, whose bare "vertical" and "auto" used
+        # dedicated columns, separate from the workspace's explicit layouts.
+        if not requested_layout or requested_layout in {"auto", "vertical"}:
+            bilingual_layout = "columns"
+    elif not modern_pair:
+        bilingual_layout = "target-only"
+    elif not requested_layout or requested_layout == "auto":
+        bilingual_layout = "vertical"
+    if modern_pair and bilingual_layout == "columns":
+        _check_columns_layout_safe(source, options)
+    reconstructed = _translate_reconstructed_xlsx(source, destination, client, callback) if bilingual_target else None
     if reconstructed is not None:
         repaired_parts = _repair_xlsx_placeholder_corruption(destination)
         _validate_xlsx_delivery_guard(destination)
@@ -1792,56 +1918,58 @@ def _translate_xlsx(source: Path, destination: Path, client: TranslationClient, 
     _update(callback, 10, "translation", "正在读取 Excel 文本索引（不会重排工作表）")
     with zipfile.ZipFile(source, "r") as archive:
         names = set(archive.namelist())
-        xml_payloads: dict[str, bytes] = {}
-        text_nodes: list[tuple[str, ET.Element, list[ET.Element], str]] = []
+        xml_roots: dict[str, LX._Element] = {}
+        text_nodes: list[tuple[str, list[LX._Element], str, str]] = []
         unique_texts: list[str] = []
         seen: set[str] = set()
-        ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        ns = _XLSX_NS
 
-        def register(package_name: str, root: ET.Element) -> None:
-            for parent in root.iter():
-                if parent.tag not in {ns + "si", ns + "is"}:
-                    continue
-                nodes = list(parent.iter(ns + "t"))
-                if not nodes:
-                    continue
-                original = "".join(node.text or "" for node in nodes)
-                normalized = _canonicalize_technical_placeholders(original)
-                if not (_should_translate_excel_text(normalized) or _split_existing_bilingual_text(normalized)):
-                    # Even a non-translated cell must be rewritten when an old
-                    # run damaged a protected placeholder.
-                    if normalized != original:
-                        text_nodes.append((package_name, parent, nodes, normalized))
-                        if normalized not in seen:
-                            seen.add(normalized)
-                            unique_texts.append(normalized)
-                    continue
-                text_nodes.append((package_name, parent, nodes, normalized))
-                if normalized not in seen:
-                    seen.add(normalized)
-                    unique_texts.append(normalized)
+        def register(package_name: str, nodes: list[LX._Element]) -> None:
+            if not nodes:
+                return
+            raw = "".join(node.text or "" for node in nodes)
+            normalized = _canonicalize_technical_placeholders(raw)
+            if normalized == raw and not (_should_translate_excel_text(normalized) or _split_existing_bilingual_text(normalized)):
+                return
+            text_nodes.append((package_name, nodes, raw, normalized))
+            if normalized not in seen:
+                seen.add(normalized)
+                unique_texts.append(normalized)
 
-        if "xl/sharedStrings.xml" in names:
-            data = archive.read("xl/sharedStrings.xml")
-            root = ET.fromstring(data)
-            xml_payloads["xl/sharedStrings.xml"] = data
-            register("xl/sharedStrings.xml", root)
-            xml_payloads["xl/sharedStrings.xml:root"] = root  # type: ignore[assignment]
+        shared_name = "xl/sharedStrings.xml"
+        if shared_name in names:
+            root = _parse_xlsx_xml(archive.read(shared_name))
+            xml_roots[shared_name] = root
+            for element in root.findall(ns + "si"):
+                register(shared_name, _xlsx_string_nodes(element))
 
         for name in sorted(n for n in names if n.startswith("xl/worksheets/") and n.endswith(".xml")):
             data = archive.read(name)
-            if b"inlineStr" not in data:
+            if not (data.startswith((b"\xff\xfe", b"\xfe\xff")) or re.search(rb"""\bt\s*=\s*['"](?:str|inlineStr)['"]""", data)):
                 continue
-            root = ET.fromstring(data)
-            xml_payloads[name] = data
-            register(name, root)
-            xml_payloads[name + ":root"] = root  # type: ignore[assignment]
+            root = _parse_xlsx_xml(data)
+            xml_roots[name] = root
+            for cell in root.findall(f"{ns}sheetData/{ns}row/{ns}c"):
+                if cell.find(ns + "f") is not None:
+                    continue
+                cell_type = cell.get("t")
+                if cell_type == "inlineStr":
+                    inline = cell.find(ns + "is")
+                    if inline is not None:
+                        register(name, _xlsx_string_nodes(inline))
+                elif cell_type == "str":
+                    # Some exporters store ordinary text in <c t="str"><v>.
+                    # Formula string caches use the same type, but must never
+                    # be changed; the formula check above excludes them.
+                    value_node = cell.find(ns + "v")
+                    if value_node is not None:
+                        register(name, [value_node])
 
         total = len(unique_texts)
         perf.mark("scan_ooxml")
         if not total:
             shutil.copy2(source, destination)
-            _update(callback, 80, "translation", "Excel 中没有需要翻译的中文自然语言文本，已原样交付")
+            _update(callback, 80, "translation", "Excel 中没有需要翻译的自然语言文本，已原样交付")
             return 0
 
         mode, mode_stats = _detect_excel_translation_mode(unique_texts)
@@ -1860,9 +1988,9 @@ def _translate_xlsx(source: Path, destination: Path, client: TranslationClient, 
                 f"AI 已识别为原始文件：自动进入完整翻译模式；待处理中文文本 {mode_stats['source_only']} 条",
             )
         _update(callback, 24, "translation", f"已建立稳定文本映射：{total} 条唯一文本；正在查询翻译记忆库")
-        bilingual_target = getattr(client, "target_language_code", "") in {"zh-vi", "zh-en"}
-        final_code = "vi" if getattr(client, "target_language_code", "") == "zh-vi" else "en"
+        final_code = "vi" if target_code == "zh-vi" else "en"
         mapping: dict[str, str] = {}
+        affixes: dict[str, tuple[str, str]] = {}
         column_targets: dict[str, str] = {}
         pending_sources: list[str] = []
         translation_inputs: list[str] = []
@@ -2018,20 +2146,47 @@ def _translate_xlsx(source: Path, destination: Path, client: TranslationClient, 
                     _update(callback, 73, "quality_repair", f"企业质量守护修复完成：{total_pending} → 0，验收通过")
         else:
             translated = client.translate_many(unique_texts)
+            stats = getattr(client, "last_batch_stats", {}) or {}
+            incomplete_batches = sum(int(stats.get(key) or 0) for key in (
+                "failed_batches", "timed_out_batches", "skipped_batches",
+            ))
+            if incomplete_batches or len(translated) != len(unique_texts):
+                raise RuntimeError(
+                    "Excel translation is incomplete. Output was blocked instead of delivering untranslated cells."
+                )
             for src, dst in zip(unique_texts, translated):
                 value = str(dst or "").strip()
-                if value:
+                if not value or value == src.strip():
+                    continue
+                if modern_pair and bilingual_layout == "columns":
+                    column_targets[src.strip()] = value
+                elif modern_pair and bilingual_layout in {"vertical", "inline"}:
+                    before, after = _bilingual_affixes(value, bilingual_layout, options)
+                    affixes[src] = (before, after)
+                    mapping[src] = f"{before}{src}{after}"
+                else:
                     mapping[src] = value
         changed = 0
         changed_values: list[str] = []
-        for _, _, nodes, original in text_nodes:
+        dirty_parts: set[str] = set()
+        for package_name, nodes, raw, original in text_nodes:
             value = mapping.get(original, original)
-            if value == original:
+            if value == raw:
                 continue
-            nodes[0].text = value
-            nodes[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-            for node in nodes[1:]:
-                node.text = ""
+            if raw == original and original in affixes:
+                before, after = affixes[original]
+                if before:
+                    nodes[0].text = before + (nodes[0].text or "")
+                    nodes[0].set(_XML_SPACE, "preserve")
+                if after:
+                    nodes[-1].text = (nodes[-1].text or "") + after
+                    nodes[-1].set(_XML_SPACE, "preserve")
+            else:
+                nodes[0].text = value
+                nodes[0].set(_XML_SPACE, "preserve")
+                for node in nodes[1:]:
+                    node.text = ""
+            dirty_parts.add(package_name)
             changed += 1
             changed_values.append(value)
 
@@ -2044,6 +2199,10 @@ def _translate_xlsx(source: Path, destination: Path, client: TranslationClient, 
         # replacement provides no customer-visible benefit here.
         step_started = time.perf_counter()
         _debug_step(source.name, "publish_xlsx_package", "ENTER", step_started)
+        xml_payloads = {
+            name: LX.tostring(xml_roots[name], encoding="utf-8", xml_declaration=True)
+            for name in dirty_parts
+        }
         _publish_xlsx_package(source, destination, archive, xml_payloads)
         _debug_step(source.name, "publish_xlsx_package", "FINISHED", step_started)
         perf.mark("write_ooxml")
@@ -2053,6 +2212,7 @@ def _translate_xlsx(source: Path, destination: Path, client: TranslationClient, 
         step_started = time.perf_counter()
         _debug_step(source.name, "side_by_side_layout", "ENTER", step_started, items=len(column_targets))
         created_columns = _apply_excel_side_by_side_layout(destination, column_targets, options)
+        changed += created_columns
         _debug_step(source.name, "side_by_side_layout", "FINISHED", step_started, changed=created_columns)
         _update(callback, 77, "translation", f"已生成真正左右分列：{created_columns} 个中外文对应单元格")
     else:
@@ -2330,6 +2490,16 @@ def _insert_pdf_translation_panel(page: Any, rect: Any, text: str, title: str, c
         raise RuntimeError(f"Translated PDF text exceeded the safe panel capacity: {title}")
 
 
+def _ocr_review_message(reading: OcrReading, label: str) -> str | None:
+    if not reading.low_confidence_lines:
+        return None
+    return (
+        f"{label}: {len(reading.low_confidence_lines)}/{reading.line_count} OCR lines below "
+        f"confidence {LOW_CONFIDENCE} (mean {reading.mean_confidence:g}/100). "
+        "Review the extracted text against the original scan."
+    )
+
+
 def _replace_pdf_text_block(page: Any, source_rect: Any, translated_text: str, page_rect: Any) -> None:
     """Write one translated block after its native text has been redacted."""
     padding = 2.0
@@ -2375,11 +2545,14 @@ def _translate_pdf_preserving_pages(
     ocr_characters = 0
     ocr_page_count = 0
     native_page_count = 0
+    ocr_reports: list[dict[str, Any]] = []
+    ocr_warnings: list[str] = []
     warnings: list[str] = []
     translated_page_count = 0
     translatable_page_count = 0
     untranslated_pages: list[int] = []
     temp_path = destination.with_name(f".{destination.stem}.{os.getpid()}.{time.time_ns()}.tmp.pdf")
+    output_doc = None
     try:
         with tempfile.TemporaryDirectory(prefix="docai_pdf_pages_") as temp_dir:
             for page_index in range(source_doc.page_count):
@@ -2388,34 +2561,63 @@ def _translate_pdf_preserving_pages(
                 native_text = "\n\n".join(item["text"] for item in native_blocks).strip()
                 text = native_text
                 used_ocr = False
+                unreadable_scan = False
                 if native_text.strip():
                     native_page_count += 1
                 if use_ocr and _pdf_page_needs_ocr(page, native_text):
+                    label = f"Page {page_index + 1}"
+                    reading = OcrReading()
+                    issue = None
                     try:
-                        pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
+                        # Small scan text was lost at the former 144 dpi. Sample
+                        # ordinary pages up to 300 dpi, with a cap for oversize sheets.
+                        scale = min(300 / 72, 3600 / max(page.rect.width, page.rect.height, 1))
+                        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csGRAY, alpha=False)
                         image_path = Path(temp_dir) / f"page_{page_index + 1:04d}.png"
                         pix.save(str(image_path))
                         preferred = getattr(client, "source_language_code", "auto") if client else "auto"
-                        ocr_text = extract_text_from_image(image_path, preferred)
-                        if ocr_text.strip():
-                            used_ocr = True
-                            ocr_page_count += 1
-                            ocr_characters += len(ocr_text)
-                            # On mixed pages retain native text and add OCR text
-                            # only when it contributes substantial new content.
-                            if len(re.sub(r"\s+", "", native_text)) < 80:
-                                text = ocr_text
-                            elif ocr_text not in native_text:
-                                text = f"{native_text}\n\n{ocr_text}"
+                        reading = recognize_image(image_path, preferred)
                     except Exception as exc:
-                        warnings.append(f"Page {page_index + 1} OCR warning: {exc}")
+                        issue = f"{label}: OCR could not run ({exc})."
+                    unreadable_scan = is_unreliable(reading) and (
+                        not native_text or _pdf_page_image_coverage(page) >= 0.68
+                    )
+                    if reading.text and not unreadable_scan:
+                        used_ocr = True
+                        ocr_page_count += 1
+                        ocr_characters += len(reading.text)
+                        # On mixed pages retain the substantial native text.
+                        if len(re.sub(r"\s+", "", native_text)) < 80:
+                            text = reading.text
+                        elif reading.text not in native_text:
+                            text = f"{native_text}\n\n{reading.text}"
+                        issue = _ocr_review_message(reading, label)
+                    elif unreadable_scan:
+                        if not reading.text:
+                            issue = f"{label}: OCR found no readable text. Review the original scan."
+                        else:
+                            issue = (
+                                f"{label}: OCR quality is too low to deliver "
+                                f"({len(reading.low_confidence_lines)}/{reading.line_count} lines below "
+                                f"confidence {LOW_CONFIDENCE}, mean {reading.mean_confidence:g}/100). "
+                                "The original page is preserved; review it or rescan at higher quality."
+                            )
+                    elif issue is None:
+                        issue = f"{label}: OCR found no readable text. Review the original scan."
+                    if issue:
+                        ocr_warnings.append(issue)
+                    ocr_reports.append({"page": page_index + 1, **reading.report()})
                     _update(callback, 25 + int((page_index + 1) / max(1, source_doc.page_count) * 20), "ocr", f"OCR page {page_index + 1}/{source_doc.page_count}")
                 page_records.append({
                     "text": _normalize_form_glyphs(text),
                     "used_ocr": used_ocr,
+                    "unreadable_scan": unreadable_scan,
                     "native_blocks": native_blocks,
                 })
 
+            if use_ocr and not any(record["text"].strip() for record in page_records):
+                reason = f" {ocr_warnings[0]}" if ocr_warnings else ""
+                raise RuntimeError(f"OCR found no readable text; no delivery was generated.{reason}")
             output_doc = fitz.open()
             logical_page_groups: list[list[int]] = []
             translated_items = 0
@@ -2427,9 +2629,10 @@ def _translate_pdf_preserving_pages(
             for page_index, record in enumerate(page_records):
                 source_page = source_doc.load_page(page_index)
                 translated_blocks: list[dict[str, Any]] = []
+                if client is not None and target_only and record["unreadable_scan"]:
+                    raise RuntimeError(f"Page {page_index + 1}: OCR found no readable text for target-only PDF delivery.")
                 if client is not None and target_only and preserve_source:
                     if record["used_ocr"]:
-                        output_doc.close()
                         raise RuntimeError(
                             f"PDF 第 {page_index + 1} 页依赖 OCR，但缺少可安全替换的文字坐标；"
                             "无法在保留图片、签名和印章的同时生成仅译文版本，已阻止交付。"
@@ -2503,7 +2706,7 @@ def _translate_pdf_preserving_pages(
                     logical_page_groups.append(physical_pages)
                     _update(callback, 50 + int((page_index + 1) / max(1, source_doc.page_count) * 30), "translation", f"Translated PDF page {page_index + 1}/{source_doc.page_count}")
                     continue
-                if preserve_source:
+                if preserve_source or record["unreadable_scan"]:
                     if orientation == "columns":
                         page_width, page_height = source_rect.width * 2 + gap, source_rect.height
                         left = fitz.Rect(0, 0, source_rect.width, source_rect.height)
@@ -2515,7 +2718,8 @@ def _translate_pdf_preserving_pages(
                         bottom = fitz.Rect(0, source_rect.height + gap, page_width, page_height)
                         source_panel, target_panel = (top, bottom) if source_first else (bottom, top)
                     output_page = output_doc.new_page(width=page_width, height=page_height)
-                    output_page.show_pdf_page(source_panel, source_doc, page_index, keep_proportion=True)
+                    if source_page.get_contents():
+                        output_page.show_pdf_page(source_panel, source_doc, page_index, keep_proportion=True)
                 else:
                     output_page = output_doc.new_page(width=source_rect.width, height=source_rect.height)
                     target_panel = output_page.rect
@@ -2540,7 +2744,6 @@ def _translate_pdf_preserving_pages(
                 _update(callback, 50 + int((page_index + 1) / max(1, source_doc.page_count) * 30), "translation", f"Translated PDF page {page_index + 1}/{source_doc.page_count}")
 
             if client is not None and (translated_items <= 0 or untranslated_pages):
-                output_doc.close()
                 if untranslated_pages:
                     pages = ", ".join(str(number) for number in untranslated_pages[:20])
                     raise RuntimeError(f"PDF 翻译质量检查失败：第 {pages} 页没有生成有效的 {target_label} 译文，已阻止交付。")
@@ -2551,7 +2754,6 @@ def _translate_pdf_preserving_pages(
             metadata["producer"] = "Document Automation AI page-preserving PDF pipeline"
             output_doc.set_metadata(metadata)
             output_doc.save(str(temp_path), garbage=4, deflate=True, clean=True)
-            output_doc.close()
         validation = fitz.open(str(temp_path))
         try:
             if validation.page_count < source_doc.page_count:
@@ -2563,6 +2765,8 @@ def _translate_pdf_preserving_pages(
             "translated_items": translated_items,
             "ocr_characters": ocr_characters,
             "ocr_page_count": ocr_page_count,
+            "ocr_pages": ocr_reports,
+            "ocr_warnings": ocr_warnings,
             "native_text_page_count": native_page_count,
             "source_page_count": source_doc.page_count,
             "target_language": target_code,
@@ -2582,6 +2786,8 @@ def _translate_pdf_preserving_pages(
             "validation": {"pages": sum(len(group) for group in logical_page_groups), "logical_pages": len(logical_page_groups)},
         }
     finally:
+        if output_doc is not None:
+            output_doc.close()
         source_doc.close()
         _unlink_with_retry(temp_path, attempts=2)
 
@@ -2777,9 +2983,17 @@ def _build_editable_ocr_document(source: Path, translated: str, ocr_text: str, c
 def _image_to_docx(source: Path, destination: Path, client: TranslationClient | None, callback: ProgressCallback | None) -> dict[str, Any]:
     _update(callback, 38, "ocr", f"Reading image: {source.name}")
     preferred = getattr(client, "source_language_code", "auto") if client else "auto"
-    ocr_text = extract_text_from_image(source, preferred)
-    if not ocr_text.strip():
-        raise RuntimeError(f"OCR produced no readable text for {source.name}.")
+    reading = recognize_image(source, preferred)
+    ocr_text = reading.text
+    if is_unreliable(reading):
+        if not ocr_text:
+            raise RuntimeError("OCR found no readable text in this image. Try a clearer scan.")
+        raise RuntimeError(
+            f"OCR quality is too low to deliver {source.name}: "
+            f"{len(reading.low_confidence_lines)}/{reading.line_count} lines are below "
+            f"confidence {LOW_CONFIDENCE} (mean {reading.mean_confidence:g}/100). "
+            "Use a clearer scan or review the original image."
+        )
     _update(callback, 58, "ocr", f"OCR extracted {len(ocr_text)} characters")
     translated = _translated_ocr_text(ocr_text, client)
     document, blocks, template = _build_editable_ocr_document(source, translated, ocr_text, client)
@@ -2787,10 +3001,13 @@ def _image_to_docx(source: Path, destination: Path, client: TranslationClient | 
     validation = _validate_docx(destination)
     if validation["text_blocks"] == 0 or validation["characters"] == 0:
         raise RuntimeError("Generated OCR DOCX is empty; delivery was blocked.")
+    review = _ocr_review_message(reading, "Image")
     return {
         "translated_items": blocks if client else 0,
         "ocr_characters": len(ocr_text),
-        "ocr_text_blocks": len([x for x in ocr_text.splitlines() if x.strip()]),
+        "ocr_text_blocks": reading.line_count,
+        "ocr_reading": reading.report(),
+        "ocr_warnings": [review] if review else [],
         "recognized_language": _detect_ocr_language(ocr_text),
         "output_template": template,
         "editable_output": True,
@@ -4197,13 +4414,12 @@ def _process_file(original_name: str, stored_path: str, output_dir: Path, client
             source = cleaned
             suffix = source.suffix.lower()
     if client is None and not (use_ocr and (suffix in IMAGE_SUFFIXES or suffix == ".pdf")):
-        destination = output_dir / Path(source.name).name
+        destination = source if cleanup_stats is not None else output_dir / Path(original_name).name
         if source.resolve() != destination.resolve():
             shutil.copy2(source, destination)
         return {"name": destination.name, "path": str(destination), "translated_items": 0, "mode": "cleaned" if cleanup_stats else "copied", "cleanup_stats": cleanup_stats}
 
     # Continue translation/conversion from the cleaned workbook when requested.
-    original_source_name = original_name
     suffix_label = _target_suffix(client)
     details: dict[str, Any] = {}
     if suffix in IMAGE_SUFFIXES and use_ocr:
@@ -4343,7 +4559,7 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
         )
         client.bilingual_layout = translation_data.get("bilingual_layout") or (conversion_data.get("options") or {}).get("bilingual_layout")
         client.layout_profile = translation_data.get("layout_profile") or (conversion_data.get("options") or {}).get("layout_profile") or "auto"
-        client.output_options = conversion_data.get("options") if isinstance(conversion_data.get("options"), dict) else {}
+        client.output_options = output_options
         return client
 
     if "translation" in services:
@@ -4366,12 +4582,12 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
     usage_rows: list[dict[str, Any]] = []
 
     conversion_data = order.get("conversion") or {}
-    output_options = conversion_data.get("options") if isinstance(conversion_data.get("options"), dict) else {}
+    output_options = dict(conversion_data["options"]) if isinstance(conversion_data.get("options"), dict) else {}
     raw_pdf_split = conversion_data.get("pdf_split") if isinstance(conversion_data.get("pdf_split"), dict) else output_options.get("pdf_split")
     pdf_split_options = dict(raw_pdf_split or {}) if isinstance(raw_pdf_split, dict) else {}
     pdf_split_enabled = bool(pdf_split_options.get("enabled"))
-    for layout_key in ("bilingual_layout", "layout_profile", "vertical_order", "column_order", "inline_order", "inline_style"):
-        if translation_data.get(layout_key) is not None and output_options.get(layout_key) is None:
+    for layout_key in ("language_mode", "bilingual_layout", "layout_profile", "vertical_order", "column_order", "inline_order", "inline_style"):
+        if translation_data.get(layout_key) is not None:
             output_options[layout_key] = translation_data.get(layout_key)
     requested_formats = conversion_data.get("formats") if "conversion" in services else ["original"]
     if not isinstance(requested_formats, list) or not requested_formats:
@@ -4394,6 +4610,12 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
         file_failures: list[dict[str, Any]] = []
         LOGGER.info("Batch worker started: index=%s file=%s", index, original_name)
         try:
+            # Different uploaded files (including archive members) can share a
+            # name or convert to the same output extension. Never let parallel
+            # workers write or remove each other's result.
+            file_output_dir = output_dir / "files" / f"{index + 1:04d}" if total > 1 else output_dir
+            file_output_dir.mkdir(parents=True, exist_ok=True)
+
             def file_progress(inner_progress: int, inner_step: str, message: str) -> None:
                 # Processing/translation occupies the first 68%% of each file's
                 # aggregate share. This works for both single and batch orders.
@@ -4412,7 +4634,7 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
             primary = _process_file(
                 original_name,
                 stored_path,
-                output_dir,
+                file_output_dir,
                 client,
                 file_progress,
                 use_ocr=("ocr" in services),
@@ -4432,14 +4654,15 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
                     validation.get("untranslated_pages", 0),
                     client.settings.get("provider") if client is not None else "none",
                 )
-            for warning in primary.get("quality_warnings", []) or []:
-                file_failures.append({
-                    "source_name": original_name,
-                    "format": "translation_quality",
-                    "status": "failed",
-                    "step": "translation",
-                    "error": str(warning),
-                })
+            for step, warnings_key in (("translation", "quality_warnings"), ("ocr", "ocr_warnings")):
+                for warning in primary.get(warnings_key) or []:
+                    file_failures.append({
+                        "source_name": original_name,
+                        "format": f"{step}_quality",
+                        "status": "failed",
+                        "step": step,
+                        "error": str(warning),
+                    })
             source_suffix = Path(original_name).suffix.lower().lstrip('.')
             source_is_pdf = source_suffix == "pdf"
             split_this_file = pdf_split_enabled and source_is_pdf
@@ -4460,7 +4683,7 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
                 converted_paths, conversion_records = convert_outputs(
                     primary_path,
                     effective_formats,
-                    output_dir,
+                    file_output_dir,
                     progress_callback=conversion_progress,
                 )
                 # PDF splitting is always sourced from the processed/translated
@@ -4508,7 +4731,7 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
                             split_settings["logical_page_groups"] = logical_groups
                         split_paths, split_records = _split_pdf_delivery(
                             converted_path,
-                            output_dir,
+                            file_output_dir,
                             split_settings,
                             delivery_stem=split_delivery_stem,
                             progress_callback=split_progress,
@@ -4517,15 +4740,15 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
                         # The split helper removes every generated part. Remove
                         # the unpublished processed PDF as well, while the real
                         # uploaded source remains untouched outside output_dir.
-                        if converted_path.parent.resolve() == output_dir.resolve():
+                        if converted_path.parent.resolve() == file_output_dir.resolve():
                             _unlink_with_retry(converted_path, attempts=2)
                         for pending in post_processed_paths:
-                            if pending.parent.resolve() == output_dir.resolve():
+                            if pending.parent.resolve() == file_output_dir.resolve():
                                 _unlink_with_retry(pending, attempts=2)
                         raise
 
                     if keep_original_pdf:
-                        original_full_path = _unique_delivery_path(output_dir / f"{split_delivery_stem}_full.pdf")
+                        original_full_path = _unique_delivery_path(file_output_dir / f"{split_delivery_stem}_full.pdf")
                         old_path = str(converted_path)
                         if converted_path.resolve() != original_full_path.resolve():
                             _replace_with_retry(converted_path, original_full_path)
@@ -4535,7 +4758,7 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
                                     record["path"] = str(converted_path)
                                     record["message"] = "保留完整 PDF，并生成拆分交付文件"
                         post_processed_paths.append(converted_path)
-                    elif converted_path.parent.resolve() == output_dir.resolve():
+                    elif converted_path.parent.resolve() == file_output_dir.resolve():
                         _unlink_with_retry(converted_path, attempts=2)
                     post_processed_paths.extend(split_paths)
                     conversion_records.extend(split_records)
@@ -4559,7 +4782,7 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
                     **({"split": split_info} if split_info else {}),
                 })
             if "enterprise_analysis" in services and Path(stored_path).suffix.lower() == ".xlsx":
-                analysis_path = output_dir / f"{Path(original_name).stem}_企业数据分析.xlsx"
+                analysis_path = file_output_dir / f"{Path(original_name).stem}_企业数据分析.xlsx"
                 analysis_stats = _create_enterprise_analysis(Path(stored_path), analysis_path, file_progress)
                 local_outputs.append({
                     "name": analysis_path.name, "path": str(analysis_path), "output_format": "xlsx",
@@ -4662,8 +4885,9 @@ def _run_local_job_single_target(order: dict[str, Any], source_paths: list[tuple
 
     successful_output_count = len(outputs)
     failure_count = len(failure_rows)
+    manual_review = "manual_review" in services or any(item.get("ocr_warnings") for item in outputs)
     state, completion_message = _resolve_job_outcome(
-        successful_output_count, failure_count, "manual_review" in services
+        successful_output_count, failure_count, manual_review
     )
 
     # Failure details remain structured in the manifest/API. Never put an
@@ -4786,7 +5010,8 @@ def run_local_job(order: dict[str, Any], source_paths: list[tuple[str, str]], ou
         "model": (aggregate_usage or {}).get("model", ""),
         "passed": not failures and all((result.get("translation_summary") or {}).get("passed") for result in results.values()),
     }
-    state, completion_message = _resolve_job_outcome(len(outputs), len(failures), "manual_review" in services)
+    manual_review = "manual_review" in services or any(item.get("ocr_warnings") for item in outputs)
+    state, completion_message = _resolve_job_outcome(len(outputs), len(failures), manual_review)
     manifest_path = output_dir / "processing_manifest.json"
     manifest_path.write_text(json.dumps({
         "order_number": order.get("order_number"),
