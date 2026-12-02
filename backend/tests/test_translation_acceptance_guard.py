@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from openpyxl import Workbook
 
@@ -89,6 +91,18 @@ def test_vietnamese_terms_are_prelocalized_before_the_provider():
     for term in ("mã thiết bị", "tiêu chuẩn nghiệm thu", "độ chính xác", "nhịp sản xuất", "liên động an toàn", "truy xuất nguồn gốc"):
         assert term in prepared
     assert not any(term in prepared for term in ("设备编号", "验收标准", "精度", "节拍", "安全联锁", "追溯"))
+
+
+def test_inspection_sheet_terms_are_prelocalized_for_vietnamese():
+    source = "来料检验表 / 模拟数据 / 序号 / 检查项目 / 抽检数 / 合格数 / 合格率 / 外观检查 / 尺寸检验"
+    prepared = _prelocalize_labels(source, "vi")
+    for term in (
+        "Bảng kiểm tra nguyên liệu đầu vào", "dữ liệu mô phỏng", "số thứ tự",
+        "hạng mục kiểm tra", "số lượng mẫu kiểm tra", "số lượng đạt", "tỷ lệ đạt",
+        "kiểm tra ngoại quan", "kiểm tra kích thước",
+    ):
+        assert term in prepared
+    assert not re.search(r"[\u3400-\u9fff]", prepared)
 
 
 def test_latin_targets_replace_source_sentence_punctuation():

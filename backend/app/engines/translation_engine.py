@@ -479,6 +479,15 @@ _TERMS_VI = {
     "设备编号": "mã thiết bị",
     "验收标准": "tiêu chuẩn nghiệm thu",
     "精度": "độ chính xác",
+    "来料检验表": "Bảng kiểm tra nguyên liệu đầu vào",
+    "抽检数": "số lượng mẫu kiểm tra",
+    "合格数": "số lượng đạt",
+    "合格率": "tỷ lệ đạt",
+    "检查项目": "hạng mục kiểm tra",
+    "外观检查": "kiểm tra ngoại quan",
+    "尺寸检验": "kiểm tra kích thước",
+    "模拟数据": "dữ liệu mô phỏng",
+    "序号": "số thứ tự",
 }
 
 
