@@ -33,7 +33,7 @@ const resolveApiBase = () => {
   if (/(^|\.)docai365\.com$/i.test(window.location.hostname)) return 'https://api.docai365.com';
   return '';
 };
-const API_BASE = resolveApiBase();
+const API_BASE = ''; // TEMP DEMO: same-origin /api/* proxy → local backend tunnel. Revert with the demo commit.
 const VERSION = '46.0.1';
 const normalizeApiDetail = detail => {
   if (detail && typeof detail === 'object' && !Array.isArray(detail)) return {
