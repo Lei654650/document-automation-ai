@@ -5,7 +5,7 @@
   "buildCommand": "cd frontend && npm run build",
   "outputDirectory": "frontend/dist",
   "rewrites": [
-    { "source": "/api/:path*", "destination": "https://supplier-shoot-cohen-corpus.trycloudflare.com/api/:path*" },
+    { "source": "/api/:path*", "destination": "https://individual-excel-scan-released.trycloudflare.com/api/:path*" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }
